@@ -1,3 +1,7 @@
+import { getMetamethod } from './metatable.js';
+
+const ITER_TRIPLE = Symbol.for('luau2ts.iterTriple');
+
 type KeyReifier = (rawKey: unknown) => unknown;
 const identityReifier: KeyReifier = (k) => k;
 let keyReifier: KeyReifier = identityReifier;
@@ -34,7 +38,9 @@ export type PairsState<T> = readonly [
 ];
 
 export function ipairs<T>(t: readonly T[] | null | undefined): IpairsState<T> {
-  return [ipairsIter, (t ?? []) as readonly T[], 0];
+  const triple = [ipairsIter, (t ?? []) as readonly T[], 0] as IpairsState<T>;
+  Object.defineProperty(triple, ITER_TRIPLE, { value: true });
+  return triple;
 }
 
 function ipairsIter<T>(state: readonly T[] | null | undefined, i: number): [number, T] | undefined {
@@ -47,7 +53,9 @@ function ipairsIter<T>(state: readonly T[] | null | undefined, i: number): [numb
 }
 
 export function pairs<T extends object>(t: T | null | undefined): PairsState<T> {
-  return [pairsIter as PairsState<T>[0], (t ?? ({} as T)) as T, null];
+  const triple = [pairsIter as PairsState<T>[0], (t ?? ({} as T)) as T, null] as PairsState<T>;
+  Object.defineProperty(triple, ITER_TRIPLE, { value: true });
+  return triple;
 }
 
 // Lua's `next(t, k)` — returns the key/value pair following `k` (or the first
@@ -136,22 +144,29 @@ export function genericIter(value: unknown): readonly [
     return [value as (s: unknown, c: unknown) => any[] | undefined, null, null];
   }
   if (Array.isArray(value)) {
-    const [maybeIter, maybeState, maybeCtrl] = value;
-    if (typeof maybeIter === 'function') {
-      // Already a triple: pairs(t) / ipairs(t) / custom iterator.
+    const isTagged = ITER_TRIPLE in value;
+    const isCustomTriple =
+      !isTagged
+      && (value.length === 2 || value.length === 3)
+      && typeof value[0] === 'function'
+      && typeof value[1] !== 'function';
+    if (isTagged || isCustomTriple) {
+      const [maybeIter, maybeState, maybeCtrl] = value;
       return [
         maybeIter as (s: unknown, c: unknown) => any[] | undefined,
         maybeState ?? null,
         maybeCtrl ?? null,
       ];
     }
-    // Plain JS array. Iterate as ipairs would.
+    // Plain JS array (including arrays of callbacks). Iterate as ipairs would.
     return [ipairsIter as unknown as (s: unknown, c: unknown) => any[] | undefined, value, 0];
   }
   if (typeof value === 'object') {
+    const mm = getMetamethod(value, '__iter');
     const obj = value as Record<string, unknown> & { __iter?: () => unknown };
-    if (typeof obj.__iter === 'function') {
-      const triple = obj.__iter();
+    const iterHook = typeof mm === 'function' ? mm : obj.__iter;
+    if (typeof iterHook === 'function') {
+      const triple = (iterHook as (v: unknown) => unknown)(value);
       if (Array.isArray(triple) && typeof triple[0] === 'function') {
         return [
           triple[0] as (s: unknown, c: unknown) => any[] | undefined,
@@ -196,6 +211,9 @@ export function pairKeys(t: unknown): any[] {
   // string-keyed properties. Array.isArray + Object.keys may overlap,
   // so check the raw key for digit-only and emit the numeric form.
   for (const k of orderedRawPairKeys(t)) {
+    const lookupKey = Array.isArray(t) && typeof k === 'number' ? k - 1 : k;
+    const val = (t as Record<string | number, unknown>)[lookupKey];
+    if (val === undefined || val === null) continue;
     if (typeof k === 'number') {
       out.push(k);
     } else {

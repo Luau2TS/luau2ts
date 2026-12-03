@@ -4,6 +4,7 @@ import { getMetamethod } from './metatable.js';
 function toNumber(v: unknown): number | undefined {
   if (typeof v === 'number') return v;
   if (typeof v === 'string') {
+    if (v.trim() === '') return undefined;
     const n = Number(v);
     return Number.isNaN(n) ? undefined : n;
   }
@@ -37,12 +38,12 @@ function callBinMetamethod(meta: BinMeta, opLabel: string, a: unknown, b: unknow
   // operand — this is what Roblox's Vector3 / CFrame / Color3 expose.
   // For commutative ops we also try b's method if a doesn't have one.
   const fluent = FLUENT_METHOD[meta];
-  if (fluent) {
+  if (fluent && !Array.isArray(a)) {
     const fluentA = (a as Record<string, unknown> | null)?.[fluent];
     if (typeof fluentA === 'function') {
       return (fluentA as (x: unknown) => unknown).call(a, b);
     }
-    if (COMMUTATIVE[meta]) {
+    if (COMMUTATIVE[meta] && !Array.isArray(b)) {
       const fluentB = (b as Record<string, unknown> | null)?.[fluent];
       if (typeof fluentB === 'function') {
         return (fluentB as (x: unknown) => unknown).call(b, a);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compile as _compile, type CompileOptions } from './compile/index.js';
+import { projectEntryOutRel } from './cli/modes.js';
 
 // Test wrapper: defaults to pretty: false (so assertions don't fight
 // Prettier's formatting decisions) and postEmitCheck: false (because
@@ -359,10 +360,10 @@ describe('compile — functions', () => {
 
   it('member function with yielding call → async', async () => {
     const r = await compile('function obj.fn() wait(1) end');
-    // Async member assignments cast the base through `any` so a typed
-    // impl-type slot (`fn: () -> ()`) doesn't reject the `Promise<void>`
-    // return. The right-hand side is still emitted as `async function`.
-    expect(norm(r.source)).toMatch(/\(obj as any\)\.fn = async function/);
+    // Async member assignments cast the base through `Record<string, unknown>`
+    // (via `unknown`) so a typed impl-type slot (`fn: () -> ()`) doesn't reject
+    // the `Promise<void>` return without leaking `any`.
+    expect(norm(r.source)).toMatch(/\(obj as unknown as Record<string, unknown>\)\.fn = async function/);
   });
 
   it('assignment with yielding function rhs propagates await to call sites', async () => {
@@ -1106,5 +1107,166 @@ describe('compile — rbxts `_LuauValue` for untyped values', () => {
     const r = await rbxts('local function f(t)\nfor k, v in pairs(t) do print(k, v) end\nend');
     expect(r.source).not.toMatch(/\bany\b/);
     expect(norm(r.source)).toContain('for (const [k, v] of pairs(t)');
+  });
+
+  it('non-class colon methods emit `this: unknown` + `_LuauValue` instead of `this: any`', async () => {
+    const r = await rbxts('local M = { x = 1 }\nfunction M:inc() return self.x + 1 end');
+    expect(r.source).not.toMatch(/\bany\b/);
+    expect(r.source).toContain('this: unknown');
+    expect(r.source).toContain('const self = this as _LuauValue');
+  });
+
+  it('class-shape constructor places dyn prologue before field inits and preserves method generics', async () => {
+    const r = await rbxts(`
+      local Foo = {}
+      Foo.__index = Foo
+      function Foo.new(x)
+        local self = setmetatable({ val = x }, Foo)
+        return self
+      end
+      function Foo:id<T>(y: T): T
+        return y
+      end
+      return Foo
+    `);
+    expect(r.source).not.toMatch(/\bany\b/);
+    const prologueIdx = r.source.indexOf('let x = x_ as _LuauValue');
+    const fieldInitIdx = r.source.indexOf('this.val = x');
+    expect(prologueIdx).toBeGreaterThan(-1);
+    expect(fieldInitIdx).toBeGreaterThan(prologueIdx);
+    expect(r.source).toMatch(/id<T>\(y: T\): T/);
+  });
+
+  it('fixes compiler bug regressions (repeat scope, multi-local shadow, mixed table list index, // floor div, compound assign, const-infer, luatuple-hoist, param-infer, type.ts)', async () => {
+    // repeat ... until referencing a body local
+    const rep = await rbxts('repeat local x = 1 until x == 1');
+    expect(rep.source).toContain('while (true)');
+    expect(rep.source).toContain('break');
+
+    // local x = x shadowing is preserved
+    const shad = await rbxts('local x = 1\nif true then local x = x; x = 2; print(x) end\nprint(x)');
+    expect(shad.source).toMatch(/let x(_local_\d+)? = x/);
+
+    // same-scope multi-local shadow declares fresh vars
+    const mshad = await rbxts('local _ = 1\nlocal _, y = pcall(function() return 42 end)\nprint(y)');
+    expect(mshad.source).toMatch(/let y:/);
+
+    // mixed table list entries use 1-based list counter, not total item index
+    const tbl = await compile('local t = { name = "hero", "sword", "shield" }');
+    expect(tbl.source).toContain('1: "sword"');
+    expect(tbl.source).toContain('2: "shield"');
+
+    // floor division // emits math.floor (not Math.floor) in rbxts
+    const idiv = await rbxts('local a = 10 // 3');
+    expect(idiv.source).toContain('math.floor(10 / 3)');
+    expect(idiv.source).not.toContain('Math.floor');
+
+    // compound ..= and //= in rbxts do not leak luau2ts/runtime
+    const comp = await rbxts('local s = "a"\ns ..= "b"\nlocal n = 10\nn //= 3');
+    expect(comp.source).not.toContain('luau2ts/runtime');
+    expect(comp.source).toContain('math.floor');
+
+    // single-var pairs/ipairs destructures key/index, not value
+    const sp = await rbxts('local d = { a = 1 }\nfor k in pairs(d) do print(k) end');
+    expect(norm(sp.source)).toContain('for (const [k] of pairs(');
+
+    // global generic function keeps <T>
+    const gen = await compile('function id<T>(x: T): T return x end');
+    expect(gen.source).toContain('function id<T>(x: T): T');
+
+    // const-infer does not mark partially reassigned multi-decl as const
+    const ci = await rbxts('local a, b = 1, 2\na = 3\nprint(a, b)');
+    expect(ci.source).not.toMatch(/const a = 1, b = 2/);
+
+    // luatuple-hoist preserves short-circuit and post-order for nested gsub
+    const sc = await rbxts('local function f(s)\nreturn s ~= nil and string.find(s, "a")\nend');
+    expect(sc.source.indexOf('s !== undefined')).toBeLessThan(sc.source.indexOf('.find('));
+    const nested = await rbxts('local function f(s: string)\nreturn string.upper(string.gsub(string.gsub(s, "a", "b"), "c", "d"))\nend');
+    expect(nested.source.indexOf('"a"')).toBeLessThan(nested.source.indexOf('"c"'));
+
+    // param-infer: tonumber(s, base) infers base as number (not string), handles conflicts and shadowing
+    const pi = await rbxts('local function parse(s, base) return tonumber(s, base) end');
+    expect(pi.source).not.toMatch(/base: string/);
+
+    // type.ts: safeIdentifier in typeof, function type generics & rest return pack, recursive literal key guard
+    const ty = await compile('local class = { x = 1 }\ntype T = typeof(class)\ntype Id = <T>(x: T) -> T\ntype Fn = (default: number, _: string, _: boolean) -> (number, ...string)\ntype Rec = Rec | "a"\ntype Map = { [Rec]: number }');
+    expect(ty.source).toContain('typeof class_');
+    expect(ty.source).toContain('<T>(x: T) => T');
+    expect(ty.source).toContain('default_: number');
+    expect(ty.source).toMatch(/\[\s*number,\s*\.\.\.string\[\]\s*\]/);
+
+    // shadowed local `game` is not hijacked by GetService macro
+    const gm = await rbxts('local game = { GetService = function(self, n) return n end }\nlocal x = game:GetService("Players")');
+    expect(gm.source).not.toContain('@rbxts/services');
+  });
+
+  it('fixes second batch of compiler bugs (parallel assign, multi-return lvalue, varargs, numeric for, dict numeric index, colon string methods, plain table .Size, truthify uninit, ModuleScript export, Rojo outRel)', async () => {
+    // 1. Parallel assignment, missing RHS nil-padding, excess RHS side-effect, trailing multi-return call
+    const par = await compile('local a, b = 1, 2\na, b = b, a\na, b = 10\na = 1, sideEffect()\nlocal function pair() return 2, 3 end\nlocal x, y, z = 1, pair()');
+    expect(par.source).toContain('[a, b] = [b, a]');
+    expect(par.source).toContain('b = null');
+    expect(par.source).toContain('sideEffect()');
+    expect(par.source).toContain('[x, y, z] = [1, ...multiret(pair())]');
+
+    // 2. Multi-return destructuring into dynamic index lvalue `t[k], x = pair()`
+    const mrlv = await compile('local function pair() return 1, 2 end\nlocal t, k, x = {}, "a", 0\nt[k], x = pair()');
+    expect(mrlv.source).not.toContain('[luaIndex(t, k)');
+    expect(mrlv.source).toContain('luaIndexSet(t, k,');
+
+    // 3. Varargs `...` in return and multi-local
+    const va = await compile('local function f(...) local a, b = ...; return ... end\nlocal function g(x, ...) return x, ... end');
+    expect(va.source).toContain('[a, b] = __varargs');
+    expect(va.source).toContain('return __varargs;');
+    expect(va.source).toContain('return [x, ...__varargs];');
+    const vaRbx = await rbxts('local function f(...) return ... end\nlocal function g(x, ...) return x, ... end');
+    expect(vaRbx.source).toContain('return $tuple(...__varargs)');
+    expect(vaRbx.source).toContain('return $tuple(x, ...__varargs)');
+
+    // 4. Numeric for hoists non-literal `to` once and avoids TDZ on `for i = i, 10`
+    const nf = await compile('local n = 5\nfor i = 1, n do n = n + 1 end\nlocal i = 3\nfor i = i, 10 do print(i) end');
+    expect(nf.source).toContain('__for_i_to = n');
+    expect(nf.source).toMatch(/for \(let i_\d+ = i;/);
+
+    // 5. Literal numeric indexing on dict tables preserves exact key (no -1)
+    const dictIdx = await compile('local prices = { [3582943767] = 100 }\nlocal p = prices[3582943767]');
+    expect(dictIdx.source).toContain('prices[3582943767]');
+    expect(dictIdx.source).not.toContain('3582943766');
+
+    // 6. Colon `:format` on plain table isn't hijacked as string.format; string `:find` uses optional chain in native
+    const cf = await compile('local logger = { format = function(self, m) return m end }\nlogger:format("hi")\nlocal r = ("hello"):find("xyz")');
+    expect(cf.source).toContain('logger.format("hi")');
+    expect(cf.source).not.toContain('stringFormat(logger');
+    expect(cf.source).toContain('stringFind(("hello"), "xyz")?.[0]');
+
+    // 7. Plain table `{ Size = 10 }` does not trigger Vector3 `.add()` heuristic
+    const sz = await rbxts('local t = { Size = 10 }\nlocal x = t.Size + 5');
+    expect(sz.source).not.toContain('.add(');
+    const szNative = await compile('local t = { Size = 10 }\nlocal x = t.Size + 5');
+    expect(szNative.source).not.toContain('.add(');
+
+    // 8. Uninitialized annotated `local x: number` does not fold `if x then` to `if (true)`
+    const tr = await compile('local x: number\nif x then print("yes") end');
+    expect(tr.source).not.toContain('if (true)');
+    expect(tr.source).toContain('isTruthy(x)');
+
+    // 9. ModuleScript `export = M` with early return or uninitialized/reassigned M
+    const modEarly = await rbxts('local M = {}\nif false then return end\nM.x = 1\nreturn M');
+    expect(modEarly.source).toMatch(/const __module_\d+ = \(\(\) =>/);
+    expect(modEarly.source).toMatch(/export = __module_\d+;/);
+    expect(modEarly.source.indexOf('export =')).toBeGreaterThan(modEarly.source.indexOf('M.x ='));
+    const modReassign = await rbxts('local M\nif true then M = { a = 1 } else M = { b = 2 } end\nreturn M');
+    expect(modReassign.source).not.toMatch(/const M!/);
+    expect(modReassign.source).toMatch(/const __export_\d+ = M;/);
+    expect(modReassign.source).toMatch(/export = __export_\d+;/);
+
+    // 10. Rojo `projectEntryOutRel` never escapes outputRoot for `../` $path entries
+    const escaped = projectEntryOutRel('/workspace/game', {
+      filePath: '/workspace/shared/src/Util.luau',
+      instancePath: ['ReplicatedStorage', 'Shared', 'Util'],
+      scriptKind: 'ModuleScript',
+      source: '',
+    });
+    expect(escaped.startsWith('..')).toBe(false);
+    expect(escaped).toBe('ReplicatedStorage/Shared/Util.ts');
   });
 });

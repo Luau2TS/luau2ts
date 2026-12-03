@@ -78,19 +78,19 @@ function classMatches(ch: string, cls: string): boolean {
  * to skip past after matching this atom.
  */
 function matchClass(s: string, sIdx: number, p: string, pIdx: number): [boolean, number] {
-  if (sIdx >= s.length) return [false, 0];
-  const ch = s[sIdx]!;
   const pc = p[pIdx];
-  if (pc === '.') return [true, 1];
+  if (pc === '.') return [sIdx < s.length, 1];
   if (pc === '%') {
     const next = p[pIdx + 1];
     if (next === undefined) return [false, 1];
-    return [classMatches(ch, next), 2];
+    if (sIdx >= s.length) return [false, 2];
+    return [classMatches(s[sIdx]!, next), 2];
   }
   if (pc === '[') {
     return matchSet(s, sIdx, p, pIdx);
   }
-  return [pc === ch, 1];
+  if (sIdx >= s.length) return [false, 1];
+  return [pc === s[sIdx]!, 1];
 }
 
 function matchSet(s: string, sIdx: number, p: string, pIdx: number): [boolean, number] {
@@ -203,10 +203,11 @@ function matchPattern(state: MatchState, sIdx: number, pIdx: number): number | n
     let depth = 1;
     let i = sIdx + 1;
     while (i < state.s.length) {
-      if (state.s[i] === open) depth += 1;
-      else if (state.s[i] === close) {
+      if (state.s[i] === close) {
         depth -= 1;
         if (depth === 0) return matchPattern(state, i + 1, pIdx + 4);
+      } else if (state.s[i] === open) {
+        depth += 1;
       }
       i += 1;
     }
@@ -327,13 +328,14 @@ export function patternGsub(
   s: string,
   repl:
     | string
-    | ((match: string, ...captures: (string | number)[]) => string)
-    | Record<string, string>,
+    | ((...args: (string | number)[]) => string | number | boolean | null | undefined)
+    | Record<string, string | number | boolean | null | undefined>,
   maxReplacements?: number,
 ): { result: string; count: number } {
   const out: string[] = [];
   let idx = 0;
   let count = 0;
+  const anchored = pattern.startsWith('^');
   while (idx <= s.length) {
     if (maxReplacements !== undefined && count >= maxReplacements) break;
     const m = patternFind(pattern, s, idx);
@@ -341,11 +343,13 @@ export function patternGsub(
     out.push(s.slice(idx, m.start));
     let replacement: string;
     if (typeof repl === 'function') {
-      const args = m.captures.length > 0 ? m.captures : [m.match];
-      replacement = String(repl(m.match, ...m.captures) ?? args[0]);
+      const args: (string | number)[] = m.captures.length > 0 ? m.captures : [m.match];
+      const res = repl(...args);
+      replacement = res === undefined || res === null || res === false ? m.match : String(res);
     } else if (typeof repl === 'object') {
       const key = m.captures.length > 0 ? String(m.captures[0]) : m.match;
-      replacement = String(repl[key] ?? m.match);
+      const val = repl[key];
+      replacement = val === undefined || val === null || val === false ? m.match : String(val);
     } else {
       // String with %0 for whole match, %1..%9 for captures
       replacement = repl.replace(/%(\d|%)/g, (_, d) => {
@@ -356,14 +360,18 @@ export function patternGsub(
       });
     }
     out.push(replacement);
+    count += 1;
+    if (anchored) {
+      idx = m.end;
+      break;
+    }
     if (m.end === m.start) {
-      // Zero-length match — emit current char and advance, else infinite loop.
-      if (idx < s.length) out.push(s[idx]!);
-      idx += 1;
+      // Zero-length match — emit char at m.start and advance past it, else infinite loop.
+      if (m.start < s.length) out.push(s[m.start]!);
+      idx = m.start + 1;
     } else {
       idx = m.end;
     }
-    count += 1;
   }
   out.push(s.slice(idx));
   return { result: out.join(''), count };

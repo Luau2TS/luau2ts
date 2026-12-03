@@ -9,10 +9,12 @@ const { factory } = ts;
 // unknown-typed leaves from structural shapes flow through without TS2345.
 const numericConstructorTypes = new Set<string>([
   'Vector3', 'Vector2', 'Vector3int16', 'Vector2int16',
-  'UDim', 'UDim2',
+  'UDim',
   'NumberRange', 'NumberSequenceKeypoint',
-  'Region3int16', 'Rect',
 ]);
+// Constructors whose 4-arg overload takes numbers, while 2-arg takes datatypes
+// (`UDim2.new(UDim, UDim)` and `Rect.new(Vector2, Vector2)`).
+const fourArgNumericConstructors = new Set<string>(['UDim2', 'Rect']);
 const constructorTypes = [
   'Vector3', 'Vector2', 'Vector3int16', 'Vector2int16',
   'CFrame', 'Color3', 'BrickColor',
@@ -27,7 +29,10 @@ const constructorTypes = [
   'CatalogSearchParams', 'Font',
 ] as const;
 for (const t of constructorTypes) {
-  registerConstructorMacro(`${t}.new`, t, 'rbxts', numericConstructorTypes.has(t));
+  const numericMode = fourArgNumericConstructors.has(t)
+    ? (argCount: number) => argCount === 4
+    : numericConstructorTypes.has(t);
+  registerConstructorMacro(`${t}.new`, t, 'rbxts', numericMode);
 }
 
 // ─── Static factories → `TypeName.method(...)` ────────────────────────────
@@ -36,8 +41,6 @@ for (const t of constructorTypes) {
 const NUMERIC_STATIC_FACTORIES = new Set([
   'UDim2.fromScale', 'UDim2.fromOffset',
   'Color3.fromRGB', 'Color3.fromHSV',
-  'Vector3.FromAxis', 'Vector3.FromNormalId',
-  'Vector2.FromAxis', 'Vector2.FromNormalId',
 ]);
 
 function emitStaticCall(typeName: string, method: string): (a: MacroArgs) => ts.Expression {

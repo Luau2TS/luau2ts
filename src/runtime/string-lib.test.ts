@@ -111,4 +111,12 @@ describe('string-lib format', () => {
     expect(stringFormat('%+d', -5)).toBe('-5');
     expect(stringFormat('% d', 5)).toBe(' 5');
   });
+
+  it('handles negative zero-padding, nil %s, and j <= 0 in sub/byte', () => {
+    expect(stringFormat('%05d', -42)).toBe('-0042');
+    expect(stringFormat('%s', undefined)).toBe('nil');
+    expect(stringSub('hello', 1, 0)).toBe('');
+    expect(stringSub('hello', 1, -10)).toBe('');
+    expect(stringByte('hello', 1, 0)).toEqual([]);
+  });
 });

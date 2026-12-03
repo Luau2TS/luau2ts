@@ -127,7 +127,7 @@ describe('macros — datatype constructors (R.2)', () => {
 describe('macros — RuntimeLib.lua recognizer (R.8)', () => {
   it('TS.async wraps as async closure', async () => {
     const out = await emit('local f = TS.async(handler)');
-    expect(out).toMatch(/async \(\.\.\.args\)\s*=>\s*handler\(\.\.\.args\)/);
+    expect(out).toMatch(/async \(\.\.\.args: unknown\[\]\)\s*=>\s*handler\(\.\.\.args\)/);
   });
 
   it('TS.await emits await', async () => {
@@ -634,7 +634,7 @@ describe('rbxts mode roundtrip-readiness (R.14)', () => {
     expect(out).not.toContain('isTruthy');
   });
 
-  it('rbxts mode emits a class field per setmetatable init key', async () => {
+  it('rbxts mode emits typed class fields per setmetatable init key without `any`', async () => {
     // Fields harvested from the `.new` factory's setmetatable init get
     // declared at the class top (so `this.x` resolves) AND assigned in
     // the constructor body (so the init expression can reference the
@@ -645,9 +645,28 @@ describe('rbxts mode roundtrip-readiness (R.14)', () => {
        function C:m() return self.name end`,
       'rbxts',
     );
-    expect(out).toMatch(/name: any;/);
-    expect(out).toMatch(/count: any;/);
+    expect(out).not.toMatch(/\bany\b/);
+    expect(out).toMatch(/name: string;/);
+    expect(out).toMatch(/count: number;/);
     expect(out).toMatch(/this\.name = name/);
     expect(out).toMatch(/this\.count = 0/);
+  });
+
+  it('table.concat without separator passes empty string to .join("")', async () => {
+    const out = await emit('local s = table.concat({"a", "b"})', 'rbxts');
+    expect(out).toContain('.join("")');
+  });
+
+  it('Vector3.FromAxis and Region3int16.new do not cast datatype/enum args to number', async () => {
+    const out = await emit(
+      `local a = Vector3.FromAxis(Enum.Axis.X)
+       local r = Region3int16.new(Vector3int16.new(), Vector3int16.new())
+       local rc = Rect.new(Vector2.new(), Vector2.new())`,
+      'rbxts',
+    );
+    expect(out).toContain('Vector3.FromAxis(Enum.Axis.X)');
+    expect(out).toContain('new Region3int16(new Vector3int16(), new Vector3int16())');
+    expect(out).toContain('new Rect(new Vector2(), new Vector2())');
+    expect(out).not.toContain('as unknown as number');
   });
 });

@@ -168,6 +168,16 @@ export class CompileContext {
    *  StaticValueType, which follows reassignments TS never sees. */
   readonly tsDeclaredTypeLocal = new Map<string, StaticValueType>();
 
+  /** Locals initialized to a non-array dictionary table literal (e.g.
+   *  `{ [3582943767] = 100 }` or `{ Size = 10 }`). Literal numeric indexing
+   *  on these must NOT subtract 1, and Roblox property-name heuristics must
+   *  NOT assume `.Size`/`.Position` are Vector3. */
+  readonly tsDictTableLocal = new Set<string>();
+
+  /** Record-literal field static types for locals initialized to a table
+   *  literal (`local t = { Size = 10 }` → `Size: 'number'`). */
+  readonly localTableFieldTypes = new Map<string, Map<string, StaticValueType>>();
+
   /** Declared annotation of a binding, kept as the parsed Luau node so
    *  member reads can resolve field types through it (including through
    *  `type` aliases). Only set where an annotation actually exists. */

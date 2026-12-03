@@ -5,51 +5,53 @@ import { patternFind, patternGmatch, patternGsub } from './pattern.js';
 
 /** Translate a Lua 1-indexed position (with negative wrap-from-end) to a JS 0-indexed clamp. */
 function toIndex(pos: number, len: number, isStart: boolean): number {
-  if (pos === 0) return 0;
   if (pos < 0) pos = len + pos + 1;
-  if (pos < 1) pos = 1;
+  if (pos < 1) return isStart ? 0 : -1;
   if (pos > len) pos = len + (isStart ? 1 : 0);
   return pos - 1;
 }
 
 // ─── Basic string ops ───────────────────────────────────────────────────────
 
-export function stringLen(s: any): number {
-  return new TextEncoder().encode(s).length;
+export function stringLen(s: unknown): number {
+  return new TextEncoder().encode(String(s)).length;
 }
 
-export function stringUpper(s: any): string {
-  return s.toUpperCase();
+export function stringUpper(s: unknown): string {
+  return String(s).toUpperCase();
 }
 
-export function stringLower(s: any): string {
-  return s.toLowerCase();
+export function stringLower(s: unknown): string {
+  return String(s).toLowerCase();
 }
 
-export function stringSub(s: any, i: number, j: number = -1): string {
-  const len = s.length;
+export function stringSub(s: unknown, i: number, j: number = -1): string {
+  const str = String(s);
+  const len = str.length;
   const start = toIndex(i, len, true);
   const end = toIndex(j, len, false) + 1;
   if (start >= end) return '';
-  return s.slice(start, end);
+  return str.slice(start, end);
 }
 
-export function stringRep(s: any, n: number, sep?: string): string {
+export function stringRep(s: unknown, n: number, sep?: string): string {
+  const str = String(s);
   if (n <= 0) return '';
-  if (!sep) return s.repeat(n);
-  return new Array<string>(n).fill(s).join(sep);
+  if (!sep) return str.repeat(n);
+  return new Array<string>(n).fill(str).join(sep);
 }
 
-export function stringReverse(s: any): string {
-  return [...s].reverse().join('');
+export function stringReverse(s: unknown): string {
+  return [...String(s)].reverse().join('');
 }
 
-export function stringByte(s: any, i = 1, j: number = i): number[] {
-  const len = s.length;
+export function stringByte(s: unknown, i = 1, j: number = i): number[] {
+  const str = String(s);
+  const len = str.length;
   const start = toIndex(i, len, true);
   const end = toIndex(j, len, false);
   const out: number[] = [];
-  for (let k = start; k <= end && k < len; k += 1) out.push(s.charCodeAt(k));
+  for (let k = start; k <= end && k < len; k += 1) out.push(str.charCodeAt(k));
   return out;
 }
 
@@ -65,18 +67,20 @@ export function stringChar(...codes: number[]): string {
  * substring (no Lua pattern interpretation).
  */
 export function stringFind(
-  s: any,
-  pattern: any,
+  s: unknown,
+  pattern: unknown,
   init = 1,
   plain = false,
 ): [number, number, ...(string | number)[]] | undefined {
-  const startIdx = toIndex(init, s.length, true);
+  const str = String(s);
+  const pat = String(pattern);
+  const startIdx = toIndex(init, str.length, true);
   if (plain) {
-    const idx = s.indexOf(pattern, startIdx);
+    const idx = str.indexOf(pat, startIdx);
     if (idx === -1) return undefined;
-    return [idx + 1, idx + pattern.length];
+    return [idx + 1, idx + pat.length];
   }
-  const m = patternFind(pattern, s, startIdx);
+  const m = patternFind(pat, str, startIdx);
   if (!m) return undefined;
   return [m.start + 1, m.end, ...m.captures];
 }
@@ -86,12 +90,14 @@ export function stringFind(
  * captures), undefined if no match.
  */
 export function stringMatch(
-  s: any,
-  pattern: any,
+  s: unknown,
+  pattern: unknown,
   init = 1,
 ): string | number | (string | number)[] | undefined {
-  const startIdx = toIndex(init, s.length, true);
-  const m = patternFind(pattern, s, startIdx);
+  const str = String(s);
+  const pat = String(pattern);
+  const startIdx = toIndex(init, str.length, true);
+  const m = patternFind(pat, str, startIdx);
   if (!m) return undefined;
   if (m.captures.length === 0) return m.match;
   if (m.captures.length === 1) return m.captures[0];
@@ -100,10 +106,10 @@ export function stringMatch(
 
 /** Lua's `string.gmatch`. Iterate captures (or whole match) per occurrence. */
 export function stringGmatch(
-  s: any,
-  pattern: any,
+  s: unknown,
+  pattern: unknown,
 ): () => string | (string | number)[] | undefined {
-  const it = patternGmatch(pattern, s);
+  const it = patternGmatch(String(pattern), String(s));
   return () => {
     const r = it.next();
     return r.done ? undefined : r.value;
@@ -114,15 +120,15 @@ export function stringGmatch(
  * Lua's `string.gsub`. Returns [resultString, replacementCount].
  */
 export function stringGsub(
-  s: any,
-  pattern: any,
+  s: unknown,
+  pattern: unknown,
   repl:
     | string
-    | ((match: string, ...captures: (string | number)[]) => string)
-    | Record<string, string>,
+    | ((...args: (string | number)[]) => string | number | boolean | null | undefined)
+    | Record<string, string | number | boolean | null | undefined>,
   n?: number,
 ): [string, number] {
-  const { result, count } = patternGsub(pattern, s, repl, n);
+  const { result, count } = patternGsub(String(pattern), String(s), repl, n);
   return [result, count];
 }
 
@@ -132,7 +138,8 @@ export function stringGsub(
  * Lua's `string.format`. Supports printf-style %d/%i/%u, %f/%g/%e, %s, %q,
  * %x/%X, %o, %c, %%. Width, precision, and flags (- + 0 #) are honored.
  */
-export function stringFormat(fmt: any, ...args: unknown[]): string {
+export function stringFormat(fmtArg: unknown, ...args: unknown[]): string {
+  const fmt = String(fmtArg);
   let out = '';
   let argIdx = 0;
   let i = 0;
@@ -205,7 +212,7 @@ function formatOne(spec: string, verb: string, arg: unknown): string {
     case 'G':
       return formatFloat(spec, Number(arg), 'g').toUpperCase();
     case 's': {
-      const s = String(arg ?? '');
+      const s = arg === null || arg === undefined ? 'nil' : String(arg);
       return applyWidthPrecision(spec, s, /*isString*/ true);
     }
     case 'q':
@@ -261,13 +268,17 @@ function formatNumeric(spec: string, n: number, base: number): string {
   const ps = parseSpec(spec);
   let body = Math.abs(n).toString(base);
   if (ps.precision >= 0) body = body.padStart(ps.precision, '0');
-  if (base === 16 && ps.alt && n !== 0) body = `0x${body}`;
+  let prefix = '';
+  if (n < 0) prefix = '-';
+  else if (ps.showSign) prefix = '+';
+  else if (ps.spacePad) prefix = ' ';
+  if (base === 16 && ps.alt && n !== 0) prefix += '0x';
   if (base === 8 && ps.alt && body[0] !== '0') body = `0${body}`;
-  let sign = '';
-  if (n < 0) sign = '-';
-  else if (ps.showSign) sign = '+';
-  else if (ps.spacePad) sign = ' ';
-  return padField(ps, sign + body);
+  if (ps.zeroPad && !ps.leftAlign && ps.precision < 0) {
+    const targetBodyLen = Math.max(0, ps.width - prefix.length);
+    return prefix + body.padStart(targetBodyLen, '0');
+  }
+  return padField(ps, prefix + body);
 }
 
 function formatFloat(spec: string, n: number, kind: 'f' | 'e' | 'g'): string {
@@ -281,6 +292,10 @@ function formatFloat(spec: string, n: number, kind: 'f' | 'e' | 'g'): string {
   if (n < 0) sign = '-';
   else if (ps.showSign) sign = '+';
   else if (ps.spacePad) sign = ' ';
+  if (ps.zeroPad && !ps.leftAlign) {
+    const targetBodyLen = Math.max(0, ps.width - sign.length);
+    return sign + body.padStart(targetBodyLen, '0');
+  }
   return padField(ps, sign + body);
 }
 

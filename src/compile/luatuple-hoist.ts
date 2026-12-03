@@ -12,7 +12,7 @@
 
 import type * as P from '../parser/index.js';
 
-const LUATUPLE_METHODS = new Set(['gsub', 'find', 'match', 'gmatch']);
+const LUATUPLE_METHODS = new Set(['gsub', 'find', 'match']);
 
 function isLuaTupleStringCall(call: P.CallExpr): boolean {
   const fn = call.func;
@@ -75,52 +75,53 @@ function derivedName(call: P.CallExpr): string {
 }
 
 // Walk an expression looking for LuaTuple-returning calls that are *not*
-// the outermost call. Collect them in pre-order (innermost first) for
-// hoisting.
+// the outermost call. Collect them in post-order (innermost first) so
+// hoisted locals are declared before outer expressions reference them.
 type ReplaceSlot = { parent: P.Expr; key: string | number };
 function findHoistable(
   root: P.Expr,
   out: { call: P.CallExpr; slot: ReplaceSlot }[],
 ): void {
   // Walk the root expression. If `root` itself is a LuaTuple call, don't
-  // hoist it (it's the outer expression). Recurse into children — any
-  // LuaTuple call found there gets hoisted.
+  // hoist it (it's the outer expression). Recurse into children first so
+  // nested LuaTuple calls are hoisted before their enclosing call.
   function walk(parent: P.Expr | null, key: string | number, expr: P.Expr): void {
-    // Don't hoist when this IS the outermost call (parent === null).
-    if (parent && expr.type === 'Call' && isLuaTupleStringCall(expr)) {
-      out.push({ call: expr, slot: { parent, key } });
-      // continue into args of the hoisted call (rare: nested LuaTuple)
-    }
-    // Recurse into substructure.
+    // Recurse into substructure before pushing `expr` (post-order).
     switch (expr.type) {
       case 'Call': {
-        // walk the callee
         walk(expr, 'func', expr.func);
-        // and each arg
         for (let i = 0; i < expr.args.length; i += 1) {
           walk(expr, i, expr.args[i]!);
         }
-        return;
+        break;
       }
       case 'IndexName':
         walk(expr, 'expr', expr.expr);
-        return;
+        break;
       case 'IndexExpr':
         walk(expr, 'expr', expr.expr);
         walk(expr, 'index', expr.index);
-        return;
+        break;
       case 'Group':
         walk(expr, 'expr', expr.expr);
-        return;
+        break;
       case 'Binary':
         walk(expr, 'left', expr.left);
-        walk(expr, 'right', expr.right);
-        return;
+        // Never hoist out of short-circuit RHS (`s ~= nil and string.find(s, ...)`):
+        // hoisting evaluates the RHS unconditionally and crashes when LHS is falsy.
+        if (expr.op !== 'and' && expr.op !== 'or') {
+          walk(expr, 'right', expr.right);
+        }
+        break;
       case 'Unary':
         walk(expr, 'expr', expr.expr);
-        return;
+        break;
       default:
-        return;
+        break;
+    }
+    // Don't hoist when this IS the outermost call (parent === null).
+    if (parent && expr.type === 'Call' && isLuaTupleStringCall(expr)) {
+      out.push({ call: expr, slot: { parent, key } });
     }
   }
   walk(null, '', root);

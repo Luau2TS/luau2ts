@@ -6,6 +6,7 @@ import type {
   TypeReferenceNode,
   TypeTableNode,
 } from '../parser/index.js';
+import { safeIdentifier } from './util.js';
 
 const { factory } = ts;
 
@@ -108,7 +109,7 @@ export function compileType(t: TypeNode | null | undefined): ts.TypeNode {
       // `typeof x` — emit a typeof query node referencing the expression's
       // identifier when possible.
       if (t.expr.type === 'Local' || t.expr.type === 'Global') {
-        return factory.createTypeQueryNode(factory.createIdentifier(t.expr.name));
+        return factory.createTypeQueryNode(factory.createIdentifier(safeIdentifier(t.expr.name)));
       }
       // `typeof(setmetatable(body :: BodyType, meta :: MetaType))` — Luau's
       // canonical "instance type" idiom. TS has no native equivalent, but we
@@ -216,21 +217,26 @@ function compileTypeReference(t: TypeReferenceNode): ts.TypeNode {
 
 /** True for key types a TS mapped type can iterate: string/number
  *  literals and unions of them. */
-function isLiteralKeyType(t: TypeNode): boolean {
+function isLiteralKeyType(t: TypeNode, seen: Set<string> = new Set()): boolean {
   switch (t.type) {
     case 'TypeGroup':
-      return isLiteralKeyType(t.groupType);
+      return isLiteralKeyType(t.groupType, seen);
     case 'TypeSingletonString':
       return true;
     case 'TypeUnion':
-      return t.types.length > 0 && t.types.every(isLiteralKeyType);
+      return t.types.length > 0 && t.types.every((u) => isLiteralKeyType(u, seen));
     case 'TypeReference': {
       // A script-local alias may itself be a literal union
       // (`type Level = "a" | "b"`). A name with no alias is a global
       // type — a Roblox class, say — which can't key a mapped type.
       if (t.prefix || t.parameters.length > 0) return false;
+      if (seen.has(t.name)) return false;
       const body = aliasBodies.get(t.name);
-      return !!body && isLiteralKeyType(body);
+      if (!body) return false;
+      seen.add(t.name);
+      const result = isLiteralKeyType(body, seen);
+      seen.delete(t.name);
+      return result;
     }
     default:
       return false;
@@ -252,10 +258,13 @@ function compileTypeTable(t: TypeTableNode): ts.TypeNode {
   }
   const members: ts.TypeElement[] = [];
   for (const prop of t.props) {
+    const propName = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(prop.name)
+      ? factory.createIdentifier(prop.name)
+      : factory.createStringLiteral(prop.name);
     members.push(
       factory.createPropertySignature(
         undefined,
-        factory.createIdentifier(prop.name),
+        propName,
         undefined,
         compileType(prop.propType),
       ),
@@ -339,21 +348,33 @@ function compileTypeTable(t: TypeTableNode): ts.TypeNode {
 
 function compileTypeFunction(t: TypeFunctionNode): ts.TypeNode {
   const params: ts.ParameterDeclaration[] = [];
+  const usedNames = new Set<string>();
   for (let i = 0; i < t.argTypes.types.length; i += 1) {
     const argType = t.argTypes.types[i]!;
     const argName = t.argNames[i];
     // Luau impl-table method shape: `addSink: (self: StateMachine, …) -> ()`.
     // TS-side the same signature is `(this: StateMachine, …) => void`, which
-    // matches the implementation we emit (`function (this: any, …) {}`).
+    // matches the implementation we emit.
     // Keep `self` as a parameter name only when it isn't the conventional
     // first-arg-of-a-method-impl — that pattern would otherwise force an
     // arity mismatch between the impl type and the actual function.
     const isImplicitSelf = i === 0 && argName?.name === 'self';
+    let paramName = isImplicitSelf
+      ? 'this'
+      : argName?.name
+        ? safeIdentifier(argName.name)
+        : `arg${i}`;
+    if (!isImplicitSelf && usedNames.has(paramName)) {
+      let suffix = i;
+      while (usedNames.has(`${paramName}${suffix}`)) suffix += 1;
+      paramName = `${paramName}${suffix}`;
+    }
+    if (!isImplicitSelf) usedNames.add(paramName);
     params.push(
       factory.createParameterDeclaration(
         undefined,
         undefined,
-        factory.createIdentifier(isImplicitSelf ? 'this' : argName?.name ?? `arg${i}`),
+        factory.createIdentifier(paramName),
         undefined,
         compileType(argType),
       ),
@@ -364,7 +385,9 @@ function compileTypeFunction(t: TypeFunctionNode): ts.TypeNode {
     const restType =
       tail.type === 'TypePackVariadic'
         ? factory.createArrayTypeNode(compileType(tail.variadicType))
-        : factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword));
+        : tail.type === 'TypePackGeneric'
+          ? factory.createTypeReferenceNode(tail.genericName)
+          : factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword));
     params.push(
       factory.createParameterDeclaration(
         undefined,
@@ -375,8 +398,33 @@ function compileTypeFunction(t: TypeFunctionNode): ts.TypeNode {
       ),
     );
   }
+  const typeParams: ts.TypeParameterDeclaration[] = [];
+  for (const g of t.generics ?? []) {
+    typeParams.push(
+      factory.createTypeParameterDeclaration(
+        undefined,
+        factory.createIdentifier(g.name),
+        undefined,
+        g.defaultValue ? compileType(g.defaultValue) : undefined,
+      ),
+    );
+  }
+  for (const g of t.genericPacks ?? []) {
+    typeParams.push(
+      factory.createTypeParameterDeclaration(
+        undefined,
+        factory.createIdentifier(g.name),
+        factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
+        factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
+      ),
+    );
+  }
   const ret = compileTypePack(t.returnTypes);
-  return factory.createFunctionTypeNode(undefined, params, ret);
+  return factory.createFunctionTypeNode(
+    typeParams.length > 0 ? typeParams : undefined,
+    params,
+    ret,
+  );
 }
 
 /** Compile a type-pack into a single TS type usable as a return type. */
@@ -385,11 +433,19 @@ export function compileTypePack(pack: TypePack | null): ts.TypeNode {
   switch (pack.type) {
     case 'TypePackExplicit': {
       const types = pack.typeList.types;
-      if (types.length === 0 && !pack.typeList.tailType) {
+      const tail = pack.typeList.tailType;
+      if (types.length === 0 && !tail) {
         return factory.createKeywordTypeNode(ts.SyntaxKind.VoidKeyword);
       }
-      if (types.length === 1 && !pack.typeList.tailType) return compileType(types[0]!);
-      return factory.createTupleTypeNode(types.map(compileType));
+      if (types.length === 0 && tail) {
+        return compileTypePack(tail);
+      }
+      if (types.length === 1 && !tail) return compileType(types[0]!);
+      const elements: (ts.TypeNode | ts.NamedTupleMember)[] = types.map(compileType);
+      if (tail) {
+        elements.push(factory.createRestTypeNode(compileTypePack(tail)));
+      }
+      return factory.createTupleTypeNode(elements);
     }
     case 'TypePackVariadic':
       return factory.createArrayTypeNode(compileType(pack.variadicType));

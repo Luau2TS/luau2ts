@@ -85,4 +85,16 @@ describe('metatable', () => {
     expect(rawlen([1, 2, 3])).toBe(3);
     expect(rawlen('hello')).toBe(5);
   });
+
+  it('allows self-referential setmetatable(T, T) without cyclic __proto__ error and invokes __index on prototype keys', () => {
+    const T: Record<string, unknown> = { x: 1 };
+    T.__index = T;
+    const res = setmetatable(T, T);
+    expect(res.x).toBe(1);
+
+    const p = setmetatable<Record<string, unknown>>({}, {
+      __index: (_t: object, k: PropertyKey) => `got_${String(k)}`,
+    });
+    expect(p.toString).toBe('got_toString');
+  });
 });

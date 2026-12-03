@@ -11,7 +11,7 @@ import type {
 import { DYN_VALUE_TYPE, type CompileContext } from './context.js';
 import { collectLocalNames, collectShapes, intersectionTypeName, mergeShape, shapeToTypeNode } from './shape-infer.js';
 import { inferParamPrimitives, type Primitive as ParamPrimitive } from './param-infer.js';
-import { compileType } from './type.js';
+import { compileType, compileTypePack } from './type.js';
 import { safeIdentifier } from './util.js';
 
 const { factory } = ts;
@@ -194,56 +194,8 @@ export function compileClassPattern(
 ): ts.ClassDeclaration {
   const members: ts.ClassElement[] = [];
 
-  // Harvest fields + initializers from `.new`'s setmetatable init.
-  // Inits run in the ctor body (not as field initializers) since the ctor
-  // params share names with the field initializer expressions.
-  const fieldNames = new Set<string>();
-  const fieldInitStmts: ts.Statement[] = [];
-  if (pattern.ctorFactory) {
-    const init = findSetmetatableInit(pattern.ctorFactory.func.body, pattern.name);
-    if (init) {
-      for (const item of init.items) {
-        if (item.kind !== 'Record') continue;
-        const key = item.key;
-        if (!key || key.type !== 'ConstantString') continue;
-        const fieldName = (key as { value: string }).value;
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(fieldName)) continue;
-        if (fieldNames.has(fieldName)) continue;
-        fieldNames.add(fieldName);
-        members.push(
-          factory.createPropertyDeclaration(
-            undefined,
-            factory.createIdentifier(fieldName),
-            undefined,
-            factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword),
-            undefined,
-          ),
-        );
-        let initializer: ts.Expression;
-        try {
-          initializer = compileExpr(item.value, ctx);
-        } catch {
-          initializer = factory.createIdentifier('undefined');
-        }
-        fieldInitStmts.push(
-          factory.createExpressionStatement(
-            factory.createAssignment(
-              factory.createPropertyAccessExpression(
-                factory.createThis(),
-                factory.createIdentifier(fieldName),
-              ),
-              initializer,
-            ),
-          ),
-        );
-      }
-    }
-  }
-
-  // Aggregate `self.X` access across ctor + methods to declare lazy-assigned
-  // fields as typed properties (the index-sig fallback fires roblox-ts no-any).
-  // Lifted out of the rbxts-only block so the methods loop can expose the
-  // shape map to compileAssign via ctx.selfFieldShapes.
+  // Aggregate `self.X` access across ctor + methods before harvesting fields
+  // so both init-table fields and lazy-assigned fields see observed shapes.
   let aggregatedSelfShape: import('./shape-infer.js').Shape | null = null;
   if (ctx.compatMode === 'rbxts') {
     aggregatedSelfShape = (() => {
@@ -264,7 +216,91 @@ export function compileClassPattern(
       for (const method of pattern.methods) merge(method.func.body);
       return aggregated;
     })();
-    if (aggregatedSelfShape) {
+  }
+
+  // Harvest fields + initializers from `.new`'s setmetatable init.
+  // Inits run in the ctor body (not as field initializers) since the ctor
+  // params share names with the field initializer expressions.
+  const fieldNames = new Set<string>();
+  const fieldInitStmts: ts.Statement[] = [];
+  if (pattern.ctorFactory) {
+    const ctorParamTypes = new Map<string, ts.TypeNode>();
+    for (const a of pattern.ctorFactory.func.args ?? []) {
+      if (a.annotation) {
+        const compiled = compileType(a.annotation);
+        if (compiled.kind !== ts.SyntaxKind.UnknownKeyword) {
+          ctorParamTypes.set(a.name, compiled);
+        }
+      }
+    }
+    const init = findSetmetatableInit(pattern.ctorFactory.func.body, pattern.name);
+    if (init) {
+      for (const item of init.items) {
+        if (item.kind !== 'Record') continue;
+        const key = item.key;
+        if (!key || key.type !== 'ConstantString') continue;
+        const fieldName = (key as { value: string }).value;
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(fieldName)) continue;
+        if (fieldNames.has(fieldName)) continue;
+        fieldNames.add(fieldName);
+        const childShape = aggregatedSelfShape
+          ? (aggregatedSelfShape as import('./shape-infer.js').Shape).props.get(fieldName)
+          : undefined;
+        const inferred = inferClassFieldType(item.value, ctorParamTypes, childShape, ctx);
+        const isDynFallback = inferred === null;
+        const fieldType = inferred ?? (
+          ctx.compatMode === 'rbxts'
+            ? factory.createTypeReferenceNode(DYN_VALUE_TYPE, undefined)
+            : factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)
+        );
+        members.push(
+          factory.createPropertyDeclaration(
+            undefined,
+            factory.createIdentifier(fieldName),
+            undefined,
+            fieldType,
+            undefined,
+          ),
+        );
+        let initializer: ts.Expression;
+        try {
+          initializer = compileExpr(item.value, ctx);
+        } catch {
+          initializer = factory.createIdentifier('undefined');
+        }
+        if (
+          isDynFallback
+          && ctx.compatMode === 'rbxts'
+          && item.value.type !== 'Local'
+          && item.value.type !== 'ConstantNumber'
+          && item.value.type !== 'ConstantInteger'
+          && !(ts.isAsExpression(initializer) && ts.isTypeReferenceNode(initializer.type)
+            && ts.isIdentifier(initializer.type.typeName) && initializer.type.typeName.text === DYN_VALUE_TYPE)
+        ) {
+          initializer = factory.createAsExpression(
+            factory.createAsExpression(
+              initializer,
+              factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
+            ),
+            factory.createTypeReferenceNode(DYN_VALUE_TYPE, undefined),
+          );
+        }
+        fieldInitStmts.push(
+          factory.createExpressionStatement(
+            factory.createAssignment(
+              factory.createPropertyAccessExpression(
+                factory.createThis(),
+                factory.createIdentifier(fieldName),
+              ),
+              initializer,
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  if (ctx.compatMode === 'rbxts' && aggregatedSelfShape) {
       // Skip method names to avoid TS2300 duplicate identifier on field declarations.
       const methodNames = new Set<string>();
       for (const method of pattern.methods) {
@@ -298,7 +334,6 @@ export function compileClassPattern(
           ),
         );
       }
-    }
   }
 
   // Constructor — prefer :constructor; fall back to the .new factory body.
@@ -342,7 +377,9 @@ export function compileClassPattern(
       factory.createConstructorDeclaration(
         undefined,
         params,
-        factory.createBlock([...fieldInitStmts, ...dynPrologue([...ctorDyn]), ...body], true),
+        // `dynPrologue` must precede `fieldInitStmts` so `this.val = x` sees
+        // the rebound `let x = x_ as _LuauValue` rather than hitting TDZ.
+        factory.createBlock([...dynPrologue([...ctorDyn]), ...fieldInitStmts, ...body], true),
       ),
     );
   }
@@ -367,17 +404,27 @@ export function compileClassPattern(
           factory.createToken(ts.SyntaxKind.DotDotDotToken),
           argsId,
           undefined,
-          factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword)),
+          factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
         )],
         undefined,
         factory.createBlock(
           [factory.createReturnStatement(
-            // Cast to `any` before `new` so the spread works regardless of ctor arity (TS2556).
             factory.createNewExpression(
               factory.createParenthesizedExpression(
                 factory.createAsExpression(
                   factory.createIdentifier(pattern.name),
-                  factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword),
+                  factory.createConstructorTypeNode(
+                    undefined,
+                    undefined,
+                    [factory.createParameterDeclaration(
+                      undefined,
+                      factory.createToken(ts.SyntaxKind.DotDotDotToken),
+                      factory.createIdentifier('args'),
+                      undefined,
+                      factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
+                    )],
+                    factory.createTypeReferenceNode(pattern.name, undefined),
+                  ),
                 ),
               ),
               undefined,
@@ -523,10 +570,44 @@ export function compileClassPattern(
     const bodyStmts = rawBody
       .map((s) => rewriteSelfToThis(s))
       .filter((s) => !isSelfThisBinding(s));
+    const methodTypeParams: ts.TypeParameterDeclaration[] = [];
+    for (const g of fnExpr.generics ?? []) {
+      methodTypeParams.push(
+        factory.createTypeParameterDeclaration(
+          undefined,
+          factory.createIdentifier(g.name),
+          undefined,
+          g.defaultValue ? compileType(g.defaultValue) : undefined,
+        ),
+      );
+    }
+    for (const g of fnExpr.genericPacks ?? []) {
+      methodTypeParams.push(
+        factory.createTypeParameterDeclaration(
+          undefined,
+          factory.createIdentifier(g.name),
+          factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
+          factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
+        ),
+      );
+    }
+    const isAsyncMethod = bodyStmts.some((s) => statementContainsAwait(s));
     const methodModifiers: ts.ModifierLike[] = [];
     if (isStatic) methodModifiers.push(factory.createModifier(ts.SyntaxKind.StaticKeyword));
-    if (bodyStmts.some((s) => statementContainsAwait(s))) {
+    if (isAsyncMethod) {
       methodModifiers.push(factory.createModifier(ts.SyntaxKind.AsyncKeyword));
+    }
+    let methodReturnType = fnExpr.returnAnnotation
+      ? compileTypePack(fnExpr.returnAnnotation)
+      : undefined;
+    if (methodReturnType && isAsyncMethod) {
+      const alreadyPromise =
+        ts.isTypeReferenceNode(methodReturnType)
+        && ts.isIdentifier(methodReturnType.typeName)
+        && methodReturnType.typeName.text === 'Promise';
+      if (!alreadyPromise) {
+        methodReturnType = factory.createTypeReferenceNode('Promise', [methodReturnType]);
+      }
     }
     members.push(
       factory.createMethodDeclaration(
@@ -534,9 +615,9 @@ export function compileClassPattern(
         undefined,
         methodName,
         undefined,
-        undefined,
+        methodTypeParams.length > 0 ? methodTypeParams : undefined,
         params,
-        undefined,
+        methodReturnType,
         factory.createBlock(bodyStmts, true),
       ),
     );
@@ -580,6 +661,60 @@ export function compileClassPattern(
     heritage,
     members,
   );
+}
+
+const CLASS_FIELD_DATATYPES = new Set([
+  'Vector3', 'Vector2', 'Vector3int16', 'Vector2int16',
+  'CFrame', 'Color3', 'BrickColor', 'UDim', 'UDim2',
+  'NumberRange', 'NumberSequence', 'NumberSequenceKeypoint',
+  'ColorSequence', 'ColorSequenceKeypoint',
+  'Region3', 'Region3int16', 'Rect', 'Ray',
+  'RaycastParams', 'OverlapParams', 'TweenInfo', 'Random',
+  'DateTime', 'Faces', 'Axes', 'PhysicalProperties', 'Font',
+]);
+
+/** Infer a field type from its setmetatable init expression, ctor param
+ *  annotations, and aggregated self-shape. Returns null to fall back to
+ *  `_LuauValue` (rbxts) / `unknown` (native). */
+function inferClassFieldType(
+  expr: Expr,
+  ctorParamTypes: Map<string, ts.TypeNode>,
+  childShape: import('./shape-infer.js').Shape | undefined,
+  ctx: CompileContext,
+): ts.TypeNode | null {
+  if (expr.type === 'Local') {
+    const paramTy = ctorParamTypes.get(expr.name);
+    if (paramTy) return paramTy;
+  }
+  if (expr.type === 'ConstantNumber' || expr.type === 'ConstantInteger') {
+    return factory.createKeywordTypeNode(ts.SyntaxKind.NumberKeyword);
+  }
+  if (expr.type === 'ConstantString') {
+    return factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword);
+  }
+  if (expr.type === 'ConstantBool') {
+    return factory.createKeywordTypeNode(ts.SyntaxKind.BooleanKeyword);
+  }
+  if (expr.type === 'Call' && expr.func.type === 'IndexName' && expr.func.expr.type === 'Global') {
+    if (
+      expr.func.expr.name === 'Instance'
+      && expr.func.index === 'new'
+      && expr.args[0]?.type === 'ConstantString'
+    ) {
+      const cls = (expr.args[0] as { value: string }).value;
+      if (ctx.oracle.isClass(cls)) {
+        return factory.createTypeReferenceNode(cls, undefined);
+      }
+    }
+    if (CLASS_FIELD_DATATYPES.has(expr.func.expr.name)) {
+      return factory.createTypeReferenceNode(expr.func.expr.name, undefined);
+    }
+  }
+  if (childShape) {
+    const fromShape = shapeToTypeNode(childShape);
+    if (fromShape) return fromShape;
+  }
+  return null;
 }
 
 /** Compile a `:constructor` or `.new` factory body. Skips the

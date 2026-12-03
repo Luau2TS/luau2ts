@@ -15,23 +15,33 @@ function unwrap<T extends object>(t: T): T {
   return raw ?? t;
 }
 
+function wouldCreateProtoCycle(target: object, proto: object): boolean {
+  let cur: object | null = proto;
+  while (cur !== null) {
+    if (cur === target) return true;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
 function makeProxy<T extends object>(target: T): T {
   return new Proxy(target, {
     get(t, key) {
       if (key === RAW_TARGET) return t;
-      if (Reflect.has(t, key)) return Reflect.get(t, key);
+      if (Object.prototype.hasOwnProperty.call(t, key)) return Reflect.get(t, key);
       const mt = metatables.get(t) as MetaLike | undefined;
-      if (!mt) return undefined;
+      if (!mt) return Reflect.get(t, key);
       const __index = mt.__index;
       if (typeof __index === 'function') return __index(t, key);
       if (__index && typeof __index === 'object') {
+        if (unwrap(__index) === t) return undefined;
         return (__index as Record<PropertyKey, unknown>)[key];
       }
-      return undefined;
+      return Reflect.get(t, key);
     },
     set(t, key, value) {
       const mt = metatables.get(t) as MetaLike | undefined;
-      if (mt && !Reflect.has(t, key)) {
+      if (mt && !Object.prototype.hasOwnProperty.call(t, key)) {
         const __newindex = mt.__newindex;
         if (typeof __newindex === 'function') {
           __newindex(t, key, value);
@@ -42,14 +52,18 @@ function makeProxy<T extends object>(target: T): T {
           return true;
         }
       }
+      if (value === undefined || value === null) {
+        return Reflect.deleteProperty(t, key);
+      }
       return Reflect.set(t, key, value);
     },
     has(t, key) {
-      if (Reflect.has(t, key)) return true;
+      if (Object.prototype.hasOwnProperty.call(t, key)) return true;
       const mt = metatables.get(t) as MetaLike | undefined;
-      if (!mt) return false;
+      if (!mt) return Reflect.has(t, key);
       const __index = mt.__index;
       if (typeof __index === 'object' && __index !== null) {
+        if (unwrap(__index) === t) return false;
         return key in __index;
       }
       return false;
@@ -74,6 +88,7 @@ export function setmetatable<T extends object>(t: T, mt: object | null): T {
     meta.__index
     && typeof meta.__index === 'object'
     && meta.__newindex === undefined
+    && !wouldCreateProtoCycle(raw, meta.__index)
   ) {
     Object.setPrototypeOf(raw, meta.__index);
     return raw;

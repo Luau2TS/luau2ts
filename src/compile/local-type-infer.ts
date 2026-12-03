@@ -223,7 +223,13 @@ function walkStat(stat: P.Stat, scope: ScopeInfo, sink: Sink): void {
       walkExpr(stat.value, scope, sink);
       if (stat.var.type === 'Local') {
         const slot = lookupDeclared(scope, stat.var.name);
-        if (slot) slot.types.add('number');
+        if (slot) {
+          if (stat.op === '..') {
+            slot.types.add('string');
+          } else {
+            slot.types.add(exprType(stat.value));
+          }
+        }
       }
       return;
     }
@@ -325,7 +331,7 @@ function finalize(scope: ScopeInfo, sink: Sink): void {
 }
 
 function pickConcrete(set: Set<LocalKind | 'unknown'>): LocalKind | undefined {
-  set.delete('unknown');
+  if (set.has('unknown')) return undefined;
   if (set.size !== 1) return undefined;
   return [...set][0]! as LocalKind;
 }

@@ -114,6 +114,25 @@ describe('pattern', () => {
       expect(result).toBe('a#b#c3');
       expect(count).toBe(2);
     });
+
+    it('passes captures (not whole match) to function replacement and keeps match on false/nil', () => {
+      const { result, count } = patternGsub('(%w+)=(%d+)', 'a=1, b=2', (k, v) => `${k}:${v}`);
+      expect(result).toBe('a:1, b:2');
+      expect(count).toBe(2);
+      expect(patternGsub('%d+', 'x1 y2', () => false).result).toBe('x1 y2');
+    });
+
+    it('matches ^ anchor once and handles zero-length $ match without corruption', () => {
+      expect(patternGsub('^.', 'abc', 'X')).toEqual({ result: 'Xbc', count: 1 });
+      expect(patternGsub('$', 'ab', 'X')).toEqual({ result: 'abX', count: 1 });
+    });
+
+    it('handles EOF quantifiers and %b with identical open/close delimiters', () => {
+      expect(patternFind('a*', '')?.match).toBe('');
+      expect(patternFind('^abc%d*$', 'abc')?.match).toBe('abc');
+      expect(patternFind('^ab?$', 'a')?.match).toBe('a');
+      expect(patternFind('%b""', 'say "hi" ok')?.match).toBe('"hi"');
+    });
   });
 
   describe('gmatch', () => {

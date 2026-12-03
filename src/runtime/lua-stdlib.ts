@@ -103,8 +103,9 @@ export const table = {
 let _mathRandomState: number | null = null;
 
 function lcgNext(): number {
-  // Same LCG MMIX uses; deterministic when seeded.
-  _mathRandomState = ((_mathRandomState! * 6364136223846793005) + 1442695040888963407) >>> 0;
+  // 32-bit LCG (Numerical Recipes) using exact 32-bit integer multiply so
+  // float64 mantissa truncation never collapses the period.
+  _mathRandomState = (Math.imul(_mathRandomState!, 1664525) + 1013904223) >>> 0;
   return _mathRandomState / 0x100000000;
 }
 
@@ -142,7 +143,7 @@ export const math = {
   deg(x: number): number { return x * (180 / Math.PI); },
   exp: Math.exp,
   floor: Math.floor,
-  fmod(x: number, y: number): number { return x - Math.floor(x / y) * y; },
+  fmod(x: number, y: number): number { return x % y; },
   frexp(x: number): [number, number] {
     if (x === 0) return [0, 0];
     const e = Math.floor(Math.log2(Math.abs(x))) + 1;
@@ -280,21 +281,35 @@ export const bit32 = {
     return acc >>> 0;
   },
   bnot(x: number): number { return (~_u32(x)) >>> 0; },
-  lshift(x: number, n: number): number { return (_u32(x) << (n & 31)) >>> 0; },
-  rshift(x: number, n: number): number { return (_u32(x) >>> (n & 31)) >>> 0; },
-  arshift(x: number, n: number): number { return (_u32(x) >> (n & 31)) >>> 0; },
+  lshift(x: number, n: number): number {
+    const d = Math.trunc(n);
+    if (d <= -32 || d >= 32) return 0;
+    return d >= 0 ? (_u32(x) << d) >>> 0 : (_u32(x) >>> -d) >>> 0;
+  },
+  rshift(x: number, n: number): number {
+    const d = Math.trunc(n);
+    if (d <= -32 || d >= 32) return 0;
+    return d >= 0 ? (_u32(x) >>> d) >>> 0 : (_u32(x) << -d) >>> 0;
+  },
+  arshift(x: number, n: number): number {
+    const d = Math.trunc(n);
+    if (d <= -32) return 0;
+    if (d >= 32) return (_u32(x) & 0x80000000) !== 0 ? 0xffffffff : 0;
+    return d >= 0 ? ((_u32(x) | 0) >> d) >>> 0 : (_u32(x) << -d) >>> 0;
+  },
   btest(...args: number[]): boolean {
     let acc = 0xffffffff;
     for (const a of args) acc &= _u32(a);
     return acc !== 0;
   },
   extract(n: number, field: number, width: number = 1): number {
-    const mask = ((1 << width) - 1) >>> 0;
+    const mask = width >= 32 ? 0xffffffff : ((1 << width) - 1) >>> 0;
     return ((_u32(n) >>> field) & mask) >>> 0;
   },
   replace(n: number, v: number, field: number, width: number = 1): number {
-    const mask = (((1 << width) - 1) << field) >>> 0;
-    return ((_u32(n) & ~mask) | ((v << field) & mask)) >>> 0;
+    const wMask = width >= 32 ? 0xffffffff : ((1 << width) - 1) >>> 0;
+    const mask = (wMask << field) >>> 0;
+    return ((_u32(n) & ~mask) | ((_u32(v) & wMask) << field)) >>> 0;
   },
   lrotate(n: number, i: number): number {
     const k = ((i % 32) + 32) % 32;

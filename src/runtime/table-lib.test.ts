@@ -109,8 +109,27 @@ describe('table-lib', () => {
       tableMove(a, 2, 4, 1, dest);
       expect(dest).toEqual([2, 3, 4, 40, 50]);
     });
-    it('maxn finds largest numeric key', () => {
+    it('move handles overlapping right-shift in the same array', () => {
+      const a = [10, 20, 30, 40];
+      tableMove(a, 1, 3, 2);
+      expect(a).toEqual([10, 10, 20, 30]);
+    });
+    it('maxn finds largest numeric key for objects and 1-based arrays', () => {
       expect(tableMaxn({ 1: 'a', 5: 'b', 10: 'c' })).toBe(10);
+      expect(tableMaxn([10, 20, 30])).toBe(3);
+      expect(tableMaxn([10])).toBe(1);
+    });
+    it('clone and clear work on dictionary tables', () => {
+      const d = { a: 1, b: 2 };
+      const c = tableClone(d);
+      expect(c).toEqual({ a: 1, b: 2 });
+      expect(c).not.toBe(d);
+      tableClear(d);
+      expect(d).toEqual({});
+    });
+    it('concat returns empty string when i > j', () => {
+      expect(tableConcat(['a'], ',', 5, 2)).toBe('');
+      expect(tableConcat(['a'], ',', 0, -1)).toBe('');
     });
   });
 

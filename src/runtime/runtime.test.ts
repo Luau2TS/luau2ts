@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   assert,
+  bit32,
   error,
+  genericIter,
   ipairs,
   isTruthy,
   luaAnd,
@@ -9,10 +11,12 @@ import {
   luaOr,
   LuaError,
   lualen,
+  math,
   pairKeys,
   pairValue,
   pairs,
   pcall,
+  setmetatable,
   tonumber,
   tostring,
   xpcall,
@@ -227,5 +231,44 @@ describe('tostring / tonumber', () => {
     expect(tonumber(42)).toBe(42);
     expect(tonumber(NaN)).toBeUndefined();
     expect(tonumber(Infinity)).toBeUndefined();
+  });
+
+  it('rejects trailing invalid characters in custom base and hex', () => {
+    expect(tonumber('123abc', 10)).toBeUndefined();
+    expect(tonumber('0x12zz')).toBeUndefined();
+  });
+
+  it('assert treats 0 and empty string as truthy per Lua semantics', () => {
+    expect(assert(0)).toBe(0);
+    expect(assert('')).toBe('');
+  });
+
+  it('honors __tostring and __len metamethods, trailing nil in lualen, and nil filtering in pairKeys', () => {
+    const obj = setmetatable({}, { __tostring: () => 'custom', __len: () => 99 });
+    expect(tostring(obj)).toBe('custom');
+    expect(lualen(obj)).toBe(99);
+    expect(lualen([1, 2, undefined])).toBe(2);
+    expect(pairKeys([10, undefined, 30])).toEqual([1, 3]);
+  });
+
+  it('genericIter iterates arrays of functions instead of calling them as iterator triples', () => {
+    const f1 = () => 'first';
+    const f2 = () => 'second';
+    const [iter, state, init] = genericIter([f1, f2]);
+    const step1 = iter(state, init);
+    expect(step1).toEqual([1, f1]);
+    const step2 = iter(state, step1![0]);
+    expect(step2).toEqual([2, f2]);
+  });
+
+  it('math.fmod, math.randomseed, and bit32 edge cases match Lua semantics', () => {
+    expect(math.fmod(-7, 3)).toBe(-1);
+    math.randomseed(1);
+    const seq = [math.random(), math.random(), math.random(), math.random()];
+    expect(new Set(seq).size).toBe(4);
+    expect(bit32.lshift(1, 32)).toBe(0);
+    expect(bit32.lshift(8, -1)).toBe(4);
+    expect(bit32.extract(0x12345678, 0, 32)).toBe(0x12345678);
+    expect(bit32.replace(0x12345678, 0xabcdef01, 0, 32)).toBe(0xabcdef01);
   });
 });

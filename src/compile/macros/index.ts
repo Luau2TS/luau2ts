@@ -46,14 +46,16 @@ export function registerConstructorMacro(
   key: string,
   typeName: string,
   mode: MacroMode = 'rbxts',
-  numericArgs = false,
+  numericArgs: boolean | ((argCount: number) => boolean) = false,
 ): void {
   registerMacro(
     key,
     ({ call, ctx, compiledArgs }) => {
       ctx.useImport('@rbxts/types', typeName);
-      const args = numericArgs
+      const isNumeric = typeof numericArgs === 'function' ? numericArgs(compiledArgs.length) : numericArgs;
+      const args = isNumeric
         ? compiledArgs.map((a, i) => {
+            if (ts.isSpreadElement(a)) return a;
             const luauArg = call.args[i];
             // Skip cast when the source arg is already a numeric
             // primitive in TS's view — Constant literals, math.X calls,
@@ -84,9 +86,12 @@ export function registerConstructorMacro(
 
 /** Look up the call shape and return a fired macro's TS expression, or
  *  `undefined` if no macro matched the current `compatMode`. */
+const LOCAL_MACRO_ROOTS = new Set(['TS', 'Roact']);
+
 export function lookupMacro(args: MacroArgs): ts.Expression | undefined {
-  const key = callKey(args.call);
-  if (!key) return undefined;
+  const resolved = callKey(args.call);
+  if (!resolved) return undefined;
+  const { key, isLocalRoot } = resolved;
 
   // Built-in: `<DetectedClass>.new(...)` → `new <DetectedClass>(...)`.
   // Detected classes come from the class-shape pass (R.9); a class that
@@ -103,6 +108,13 @@ export function lookupMacro(args: MacroArgs): ts.Expression | undefined {
     }
   }
 
+  // Never hijack shadowed locals (`local game = ...; game:GetService(...)`)
+  // with global stdlib/Roblox macros — only allow local roots for `TS.*` and `Roact.*`.
+  if (isLocalRoot) {
+    const rootName = key.split('.')[0]!;
+    if (!LOCAL_MACRO_ROOTS.has(rootName)) return undefined;
+  }
+
   const entry = registry.get(key);
   if (!entry) return undefined;
   if (entry.mode !== 'always' && entry.mode !== args.ctx.compatMode) return undefined;
@@ -112,10 +124,10 @@ export function lookupMacro(args: MacroArgs): ts.Expression | undefined {
 /** Compute the dotted key for a call expression's callee. Returns
  *  `undefined` if the shape isn't recognizable (e.g. a method call on a
  *  computed expression). */
-function callKey(call: Extract<Expr, { type: 'Call' }>): string | undefined {
+function callKey(call: Extract<Expr, { type: 'Call' }>): { key: string; isLocalRoot: boolean } | undefined {
   const func = call.func;
   // Bare global: `tonumber(x)` → 'tonumber'
-  if (func.type === 'Global') return func.name;
+  if (func.type === 'Global') return { key: func.name, isLocalRoot: false };
   // Member access: `Object.member` or `Object:member` → 'Object.member'.
   if (func.type === 'IndexName') {
     const parts: string[] = [func.index];
@@ -126,11 +138,11 @@ function callKey(call: Extract<Expr, { type: 'Call' }>): string | undefined {
     }
     if (cur.type === 'Global') {
       parts.unshift(cur.name);
-      return parts.join('.');
+      return { key: parts.join('.'), isLocalRoot: false };
     }
     if (cur.type === 'Local') {
       parts.unshift(cur.name);
-      return parts.join('.');
+      return { key: parts.join('.'), isLocalRoot: true };
     }
   }
   return undefined;

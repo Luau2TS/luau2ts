@@ -1,3 +1,5 @@
+import { getMetamethod } from './metatable.js';
+
 export function tostring(value: unknown): string {
   if (value === null || value === undefined) return 'nil';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
@@ -11,6 +13,8 @@ export function tostring(value: unknown): string {
   if (typeof value === 'string') return value;
   if (typeof value === 'function') return `function: ${anonAddr(value)}`;
   if (typeof value === 'object') {
+    const mm = getMetamethod(value, '__tostring');
+    if (typeof mm === 'function') return String((mm as (v: unknown) => unknown)(value));
     const obj = value as { __tostring?: () => string; toString?: () => string };
     if (typeof obj.__tostring === 'function') return obj.__tostring();
     if (Array.isArray(value)) return `table: ${anonAddr(value)}`;
@@ -40,11 +44,18 @@ export function tonumber(value: unknown, base?: number): number | undefined {
   if (trimmed === '') return undefined;
   if (base !== undefined) {
     if (base < 2 || base > 36 || !Number.isInteger(base)) return undefined;
+    const body = trimmed.replace(/^[+-]/, '');
+    if (body.length === 0) return undefined;
+    const validDigits = '0123456789abcdefghijklmnopqrstuvwxyz'.slice(0, base);
+    for (const ch of body.toLowerCase()) {
+      if (!validDigits.includes(ch)) return undefined;
+    }
     const parsed = parseInt(trimmed, base);
     return Number.isNaN(parsed) ? undefined : parsed;
   }
   // Decimal / hex / inf — match Lua's permissive parser.
   if (/^[+-]?0[xX]/.test(trimmed)) {
+    if (!/^[+-]?0[xX][0-9a-fA-F]+$/.test(trimmed)) return undefined;
     const hex = parseInt(trimmed, 16);
     return Number.isNaN(hex) ? undefined : hex;
   }

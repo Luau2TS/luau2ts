@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { compile, type CompileOptions, type CompileResult } from '../compile/index.js';
 import {
   buildCorpusIndex,
@@ -286,10 +286,10 @@ export async function compileProjectMode(
 
   const moduleOutPaths = new Map<string, string>();
   for (const entry of project.scripts) {
-    const rel = relative(projectDir, entry.filePath);
+    const outRel = projectEntryOutRel(projectDir, entry);
     moduleOutPaths.set(
       instancePathToCorpusPath(entry.instancePath),
-      modulePathOf(join(dirname(rel), tsCounterpart(basename(rel)))),
+      modulePathOf(outRel),
     );
   }
 
@@ -297,8 +297,7 @@ export async function compileProjectMode(
   for (const entry of project.scripts) {
     const corpusPath = instancePathToCorpusPath(entry.instancePath);
     const base = compileOptionsFor(entry.filePath, opts);
-    const rel = relative(projectDir, entry.filePath);
-    const outRel = join(dirname(rel), tsCounterpart(basename(rel)));
+    const outRel = projectEntryOutRel(projectDir, entry);
     const result = await compile(entry.source, {
       ...base,
       corpusPath,
@@ -325,6 +324,20 @@ export async function compileProjectMode(
     `[luau2ts] compiled ${project.scripts.length} script(s) from ${project.name} into ${outputRoot}\n`,
   );
   return anyErrors ? 1 : 0;
+}
+
+/** Compute a relative output path inside `outputRoot` for a Rojo project
+ *  entry. If a `$path` points outside `projectDir` (e.g. `../shared/src`),
+ *  derive the output path from `entry.instancePath` instead so writes never
+ *  escape `-o <outputDir>`. */
+export function projectEntryOutRel(projectDir: string, entry: LuauScriptEntry): string {
+  const rel = relative(projectDir, entry.filePath);
+  if (!isAbsolute(rel) && !rel.startsWith('..')) {
+    return join(dirname(rel), tsCounterpart(basename(rel)));
+  }
+  const safeParts = entry.instancePath.filter((p) => p && p !== '.' && p !== '..');
+  const dirParts = safeParts.length > 1 ? safeParts.slice(0, -1) : [];
+  return join(...dirParts, tsCounterpart(basename(entry.filePath)));
 }
 
 function instancePathToCorpusPath(parts: LuauScriptEntry['instancePath']): string {

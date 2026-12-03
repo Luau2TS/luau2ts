@@ -582,6 +582,18 @@ function statementsOf(stat: Stat, ctx: CompileContext): ts.Statement[] {
       }
       if (stat.values.length === 1) {
         const value = stat.values[0]!;
+        if (value.type === 'Varargs') {
+          if (ctx.compatMode === 'rbxts') {
+            return [factory.createReturnStatement(
+              factory.createCallExpression(
+                factory.createIdentifier('$tuple'),
+                undefined,
+                [factory.createSpreadElement(factory.createIdentifier('__varargs'))],
+              ),
+            )];
+          }
+          return [factory.createReturnStatement(factory.createIdentifier('__varargs'))];
+        }
         let compiled = ctx.compatMode === 'rbxts'
           && value.type === 'Local'
           && ctx.tsLuauChildLocal.has(value.name)
@@ -596,8 +608,13 @@ function statementsOf(stat: Stat, ctx: CompileContext): ts.Statement[] {
         return [factory.createReturnStatement(compiled)];
       }
       // Multi-value return: native emits array; rbxts emits `$tuple(...)` macro
-      // so roblox-ts round-trips to native `return a, b`.
-      const compiled = stat.values.map((v) => compileExpr(v, ctx));
+      // so roblox-ts round-trips to native `return a, b`. A trailing `...`
+      // spreads `__varargs` so all vararg values are forwarded.
+      const compiled = stat.values.map((v, idx) =>
+        idx === stat.values.length - 1 && v.type === 'Varargs'
+          ? factory.createSpreadElement(factory.createIdentifier('__varargs'))
+          : compileExpr(v, ctx),
+      );
       if (ctx.compatMode === 'rbxts') {
         return [factory.createReturnStatement(
           factory.createCallExpression(
@@ -624,7 +641,31 @@ function statementsOf(stat: Stat, ctx: CompileContext): ts.Statement[] {
           compileBlock(stat.body, ctx),
         ),
       ];
-    case 'Repeat':
+    case 'Repeat': {
+      // In Luau, locals declared inside a `repeat` body stay in scope for the
+      // `until` condition. In JS/TS, `do { ... } while (cond)` closes the block
+      // scope before `cond`. Emit `while (true) { ...; if (cond) break; }`
+      // whenever `cond` references a local declared in the body.
+      if (repeatConditionUsesBodyLocal(stat.body, stat.condition)) {
+        const inner = ctx.withScope(() => {
+          const stmts = compileBlockBody(stat.body, ctx);
+          const cond = truthify(
+            compileExpr(stat.condition, ctx),
+            ctx,
+            staticTypeOfExpr(stat.condition, ctx),
+          );
+          stmts.push(
+            factory.createIfStatement(cond, factory.createBreakStatement()),
+          );
+          return stmts;
+        });
+        return [
+          factory.createWhileStatement(
+            factory.createTrue(),
+            factory.createBlock(inner, true),
+          ),
+        ];
+      }
       return [
         factory.createDoStatement(
           compileBlock(stat.body, ctx),
@@ -638,6 +679,7 @@ function statementsOf(stat: Stat, ctx: CompileContext): ts.Statement[] {
           ),
         ),
       ];
+    }
     case 'For':
       return [compileFor(stat, ctx)];
     case 'ForIn':
@@ -668,6 +710,126 @@ function statementsOf(stat: Stat, ctx: CompileContext): ts.Statement[] {
     default:
       return [throwUnsupported(`luau-to-ts: unsupported statement '${stat.type}'`)];
   }
+}
+
+/** True when a `repeat ... until cond` condition references a local declared
+ *  directly inside the `repeat` body (which stays in scope in Luau, unlike JS `do-while`). */
+function repeatConditionUsesBodyLocal(body: Stat, condition: Expr): boolean {
+  const declared = new Set<string>();
+  const stmts = body.type === 'Block' ? body.body : [body];
+  for (const s of stmts) {
+    if (s.type === 'Local') {
+      for (const v of s.vars) declared.add(v.name);
+    } else if (s.type === 'LocalFunction') {
+      declared.add(s.name.name);
+    }
+  }
+  if (declared.size === 0) return false;
+  let found = false;
+  walkLuauNodes(condition, (n) => {
+    if (found) return;
+    if (n.type === 'Local' && 'name' in n && declared.has((n as { name: string }).name)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function forBoundNeedsHoist(bound: Expr, body: Stat): boolean {
+  let hasCall = false;
+  let readsMemory = false;
+  const referencedNames = new Set<string>();
+  walkLuauNodes(bound, (n) => {
+    if (n.type === 'Call') hasCall = true;
+    else if (n.type === 'IndexName' || n.type === 'IndexExpr') readsMemory = true;
+    else if ((n.type === 'Local' || n.type === 'Global') && 'name' in n) {
+      referencedNames.add((n as { name: string }).name);
+    }
+  });
+  if (hasCall) return true;
+  if (referencedNames.size === 0 && !readsMemory) return false;
+  let mutated = false;
+  walkLuauNodes(body, (n) => {
+    if (mutated) return;
+    if (n.type === 'Assign' && 'vars' in n) {
+      for (const lhs of (n as unknown as AssignStat).vars) {
+        if ((lhs.type === 'Local' || lhs.type === 'Global') && referencedNames.has((lhs as { name: string }).name)) {
+          mutated = true;
+          return;
+        }
+        if (readsMemory && (lhs.type === 'IndexName' || lhs.type === 'IndexExpr')) {
+          mutated = true;
+          return;
+        }
+      }
+    } else if (n.type === 'CompoundAssign' && 'var' in n) {
+      const lhs = (n as unknown as CompoundAssignStat).var;
+      if ((lhs.type === 'Local' || lhs.type === 'Global') && referencedNames.has((lhs as { name: string }).name)) {
+        mutated = true;
+      } else if (readsMemory && (lhs.type === 'IndexName' || lhs.type === 'IndexExpr')) {
+        mutated = true;
+      }
+    }
+  });
+  return mutated;
+}
+
+function isNonArrayTableLiteral(expr: Expr): expr is Extract<Expr, { type: 'Table' }> {
+  if (expr.type !== 'Table' || expr.items.length === 0) return false;
+  if (expr.items.every((i) => i.kind === 'List')) return false;
+  if (expr.items.every((i) => i.kind === 'General')) {
+    const keys = expr.items.map((i) =>
+      i.key && (i.key.type === 'ConstantNumber' || i.key.type === 'ConstantInteger')
+        ? (i.key as { value: number }).value
+        : NaN,
+    );
+    if (keys.every((k, idx) => k === idx + 1)) return false;
+  }
+  return true;
+}
+
+function receiverIsDictTable(expr: Expr, ctx: CompileContext): boolean {
+  if (expr.type === 'Group' || expr.type === 'TypeAssertion') return receiverIsDictTable(expr.expr, ctx);
+  if (isNonArrayTableLiteral(expr)) return true;
+  if (expr.type === 'Local' && ctx.tsDictTableLocal.has(expr.name)) return true;
+  return false;
+}
+
+function tsStmtsAssignName(stmts: readonly ts.Statement[], name: string): boolean {
+  let assigned = false;
+  const visit = (node: ts.Node): void => {
+    if (assigned) return;
+    if (
+      ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    ) {
+      if (ts.isIdentifier(node.left) && node.left.text === name) {
+        assigned = true;
+        return;
+      }
+    }
+    if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+      && ts.isIdentifier(node.operand)
+      && node.operand.text === name
+    ) {
+      assigned = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const s of stmts) visit(s);
+  return assigned;
+}
+
+function typeNodeForStaticType(t: StaticValueType): ts.TypeNode {
+  if (t === 'number') return factory.createKeywordTypeNode(ts.SyntaxKind.NumberKeyword);
+  if (t === 'string') return factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword);
+  if (t === 'boolean') return factory.createKeywordTypeNode(ts.SyntaxKind.BooleanKeyword);
+  if (t.startsWith('datatype:')) return factory.createTypeReferenceNode(t.slice('datatype:'.length), undefined);
+  return dynTypeNode();
 }
 
 /** Does `node` contain a free reference to `name` (binding-position-aware)? */
@@ -904,53 +1066,103 @@ function initIsOracleTyped(rawExpr: Expr, ctx: CompileContext): boolean {
 }
 
 function compileLocal(stat: LocalStat, ctx: CompileContext): ts.Statement[] {
-  // Drop `local X = X` — happens when a macro (e.g. GetService) rewrites RHS to match LHS.
+  // Drop `local X = X` ONLY when a macro-rewritten Call (e.g. GetService)
+  // produces an identifier matching LHS. Genuine `local x = x` Luau shadowing
+  // must keep its declaration so inner writes don't mutate the outer binding.
   if (stat.vars.length === 1 && stat.values.length === 1) {
     const v = stat.vars[0]!;
     const init = stat.values[0]!;
-    const compiledInit = compileExpr(init, ctx);
-    if (
-      ts.isIdentifier(compiledInit)
-      && compiledInit.text === safeIdentifier(v.name)
-    ) {
-      ctx.suppressLocal(v.name);
-      ctx.defineLocal(v.name, typeFromAnnotation(v.annotation, init, ctx));
-      ctx.noteDeclaredType(v.name, v.annotation);
-      // `local c = zeroControls()` / `local mut = s.mut`: TS infers the
-      // init's declared type for the binding, so track it as if it had
-      // been written on the local.
-      if (!v.annotation && init && ctx.compatMode === 'rbxts') {
-        const inherited = declaredAnnotationOfExpr(init, ctx);
-        if (inherited) bindDeclaredAnnotation(v.name, inherited, ctx);
+    if (init.type === 'Call') {
+      const compiledInit = compileExpr(init, ctx);
+      if (
+        ts.isIdentifier(compiledInit)
+        && compiledInit.text === safeIdentifier(v.name)
+      ) {
+        ctx.suppressLocal(v.name);
+        ctx.defineLocal(v.name, typeFromAnnotation(v.annotation, init, ctx));
+        ctx.noteDeclaredType(v.name, v.annotation);
+        // `local c = zeroControls()` / `local mut = s.mut`: TS infers the
+        // init's declared type for the binding, so track it as if it had
+        // been written on the local.
+        if (!v.annotation && init && ctx.compatMode === 'rbxts') {
+          const inherited = declaredAnnotationOfExpr(init, ctx);
+          if (inherited) bindDeclaredAnnotation(v.name, inherited, ctx);
+        }
+        if (ctx.compatMode === 'rbxts' && initIsOracleTyped(init, ctx)) {
+          ctx.tsTypedClassLocal.set(v.name, resolveOracleClassOfExpr(init, ctx) ?? 'Instance');
+        }
+        return [];
       }
-      if (ctx.compatMode === 'rbxts' && initIsOracleTyped(init, ctx)) {
-        ctx.tsTypedClassLocal.set(v.name, resolveOracleClassOfExpr(init, ctx) ?? 'Instance');
-      }
-      return [];
     }
   }
 
-  // Multi-LHS / single-call → destructuring multi-return.
-  if (stat.vars.length > 1 && stat.values.length === 1 && stat.values[0]?.type === 'Call') {
-    const savedMR = ctx.preferMultiReturn;
-    ctx.preferMultiReturn = true;
-    const rawInit = compileExpr(stat.values[0]!, ctx);
-    ctx.preferMultiReturn = savedMR;
-    // @rbxts/types declares the tuple for oracle methods (`GetComponents`,
-    // `WorldToViewportPoint`) and the string library; destructuring those
-    // directly keeps every slot typed. Anything else bridges through
-    // `unknown[]` — `as [unknown, unknown]` fails TS2352 against LuaTuple.
-    const tupleSlots = ctx.compatMode === 'rbxts' ? oracleTupleSlots(stat.values[0]!, ctx) : null;
-    const init = ctx.compatMode === 'rbxts'
-      ? tupleSlots
-        ? rawInit
-        : assertExpression(rawInit, factory.createArrayTypeNode(dynTypeNode()))
-      : factory.createCallExpression(
-          factory.createIdentifier(ctx.use('multiret')),
-          undefined,
-          [rawInit],
-        );
+  // Multi-LHS with trailing multi-return Call or Varargs → destructuring.
+  const lastLocalVal = stat.values[stat.values.length - 1];
+  const isTrailingMultiLocal =
+    stat.vars.length > 1
+    && stat.values.length >= 1
+    && stat.values.length < stat.vars.length
+    && (lastLocalVal?.type === 'Call' || lastLocalVal?.type === 'Varargs');
+  if (isTrailingMultiLocal && lastLocalVal) {
+    const isSingleCall = stat.values.length === 1 && lastLocalVal.type === 'Call';
+    const isSingleVarargs = stat.values.length === 1 && lastLocalVal.type === 'Varargs';
+    let init: ts.Expression;
+    let tupleSlots: ReturnType<typeof oracleTupleSlots> = null;
+    if (isSingleCall) {
+      const savedMR = ctx.preferMultiReturn;
+      ctx.preferMultiReturn = true;
+      const rawInit = compileExpr(lastLocalVal, ctx);
+      ctx.preferMultiReturn = savedMR;
+      tupleSlots = ctx.compatMode === 'rbxts' ? oracleTupleSlots(lastLocalVal, ctx) : null;
+      init = ctx.compatMode === 'rbxts'
+        ? tupleSlots
+          ? rawInit
+          : assertExpression(rawInit, factory.createArrayTypeNode(dynTypeNode()))
+        : factory.createCallExpression(
+            factory.createIdentifier(ctx.use('multiret')),
+            undefined,
+            [rawInit],
+          );
+    } else if (isSingleVarargs) {
+      init = ctx.compatMode === 'rbxts'
+        ? assertExpression(factory.createIdentifier('__varargs'), factory.createArrayTypeNode(dynTypeNode()))
+        : factory.createIdentifier('__varargs');
+    } else {
+      // `local a, b, c = expr1, pair()` or `local a, b, c = expr1, ...`:
+      // spread the trailing multi-return into a single array literal so all
+      // RHS expressions evaluate before any LHS binding is created.
+      const prefix = stat.values.slice(0, -1).map((e) => compileExpr(e, ctx));
+      let tailArr: ts.Expression;
+      if (lastLocalVal.type === 'Varargs') {
+        tailArr = factory.createIdentifier('__varargs');
+      } else {
+        const savedMR = ctx.preferMultiReturn;
+        ctx.preferMultiReturn = true;
+        const rawTail = compileExpr(lastLocalVal, ctx);
+        ctx.preferMultiReturn = savedMR;
+        tailArr = ctx.compatMode === 'rbxts'
+          ? assertExpression(rawTail, factory.createArrayTypeNode(dynTypeNode()))
+          : factory.createCallExpression(
+              factory.createIdentifier(ctx.use('multiret')),
+              undefined,
+              [rawTail],
+            );
+      }
+      const combined = factory.createArrayLiteralExpression(
+        [...prefix, factory.createSpreadElement(tailArr)],
+        false,
+      );
+      init = ctx.compatMode === 'rbxts'
+        ? assertExpression(combined, factory.createArrayTypeNode(dynTypeNode()))
+        : combined;
+    }
     const anyShadow = stat.vars.some((v) => ctx.hasLocalInCurrentScope(v.name));
+    // Compute fresh (not-yet-declared) locals BEFORE `assignLocal` adds them
+    // to the current scope; otherwise `fresh` is always empty and `local _, x = f()`
+    // emits `[_, x] = ...` with an undeclared `x`.
+    const freshVars = anyShadow
+      ? stat.vars.filter((v) => !ctx.hasLocalInCurrentScope(v.name))
+      : [];
     stat.vars.forEach((v, i) => {
       const slot = tupleSlots?.[i];
       ctx.assignLocal(v.name, v.annotation ? typeFromAnnotation(v.annotation) : slot?.staticType ?? 'unknown');
@@ -967,14 +1179,40 @@ function compileLocal(stat: LocalStat, ctx: CompileContext): ts.Statement[] {
       // Same-scope shadow: emit destructuring assignment, not `let` — Luau reuses the binding.
       // Names not yet declared in this scope (`local _, x = f()` after an
       // earlier `local _`) still need their own `let`.
-      const fresh = stat.vars.filter((v) => !ctx.hasLocalInCurrentScope(v.name));
-      const decls: ts.Statement[] = fresh.length > 0
+      const seenFresh = new Set<string>();
+      const uniqueFresh: typeof freshVars = [];
+      for (const v of freshVars) {
+        const js = safeIdentifier(v.name);
+        if (seenFresh.has(js)) continue;
+        seenFresh.add(js);
+        uniqueFresh.push(v);
+      }
+      const decls: ts.Statement[] = uniqueFresh.length > 0
         ? [factory.createVariableStatement(
             undefined,
             factory.createVariableDeclarationList(
-              [...new Set(fresh.map((v) => safeIdentifier(v.name)))].map((n) =>
-                factory.createVariableDeclaration(factory.createIdentifier(n), undefined, undefined, undefined),
-              ),
+              uniqueFresh.map((v) => {
+                const slotIdx = stat.vars.indexOf(v);
+                const slot = tupleSlots?.[slotIdx];
+                let freshTy: ts.TypeNode | undefined;
+                if (v.annotation) {
+                  freshTy = compileType(v.annotation);
+                } else if (ctx.compatMode === 'rbxts') {
+                  if (slot?.className) {
+                    freshTy = factory.createTypeReferenceNode(slot.className, undefined);
+                  } else if (slot && slot.staticType !== 'unknown') {
+                    freshTy = typeNodeForStaticType(slot.staticType);
+                  } else {
+                    freshTy = dynTypeNode();
+                  }
+                }
+                return factory.createVariableDeclaration(
+                  factory.createIdentifier(safeIdentifier(v.name)),
+                  undefined,
+                  freshTy,
+                  undefined,
+                );
+              }),
               ts.NodeFlags.Let,
             ),
           )]
@@ -1399,8 +1637,24 @@ function compileLocal(stat: LocalStat, ctx: CompileContext): ts.Statement[] {
           initExpr,
         ),
       );
-      ctx.defineLocal(v.name, typeFromAnnotation(v.annotation, init, ctx));
+      // Uninitialized annotated locals (`local x: number`) hold `nil` at runtime
+      // until assigned, so track their static value type as `'unknown'` rather
+      // than `'number'` — otherwise `truthify` folds `if x then` to `if (true)`.
+      ctx.defineLocal(v.name, init ? typeFromAnnotation(v.annotation, init, ctx) : 'unknown');
       ctx.noteDeclaredType(v.name, v.annotation);
+      if (init && isNonArrayTableLiteral(init)) {
+        ctx.tsDictTableLocal.add(v.name);
+        const fieldMap = new Map<string, StaticValueType>();
+        for (const item of init.items) {
+          if (item.kind === 'Record' && item.key?.type === 'ConstantString') {
+            fieldMap.set((item.key as { value: string }).value, staticTypeOfExpr(item.value, ctx));
+          }
+        }
+        ctx.localTableFieldTypes.set(v.name, fieldMap);
+      } else {
+        ctx.tsDictTableLocal.delete(v.name);
+        ctx.localTableFieldTypes.delete(v.name);
+      }
       const emittedDyn = !!typeNode && ts.isTypeReferenceNode(typeNode)
         && ts.isIdentifier(typeNode.typeName) && typeNode.typeName.text === DYN_VALUE_TYPE;
       if (declaredDyn && (emittedDyn || !typeNode)) ctx.noteDeclaredTypeKind(v.name, 'dyn');
@@ -1789,29 +2043,41 @@ function compileFunctionStat(stat: FunctionStat, ctx: CompileContext): ts.Statem
       asyncModIfNeeded(fn.body),
       undefined,
       factory.createIdentifier(safeIdentifier(stat.name.name)),
-      undefined,
+      ts.isFunctionExpression(fn) ? fn.typeParameters : undefined,
       // Reuse the parameters the expression compile produced: the body
       // was compiled against them (rebound `_LuauValue` params included),
       // and a second inference here could disagree.
       ts.isFunctionExpression(fn) || ts.isArrowFunction(fn)
         ? fn.parameters
         : paramsFromLocals(stat.func.args, ctx, declShapes, undefined, stat.name.name),
-      stat.func.returnAnnotation ? compileTypePack(stat.func.returnAnnotation) : undefined,
+      ts.isFunctionExpression(fn) && fn.type
+        ? fn.type
+        : stat.func.returnAnnotation
+          ? compileTypePack(stat.func.returnAnnotation)
+          : undefined,
       fn.body,
     );
   }
   // Member `obj.x = function ...`. When the impl got forced-async (body
-  // contains an `await` via pcall etc.), cast the base through `any` so
-  // the sync slot's return type doesn't reject the Promise<T> impl.
+  // contains an `await` via pcall etc.), cast the base through `Record<string, unknown>`
+  // (via `unknown`) so the sync slot's return type doesn't reject `Promise<T>` without leaking `any`.
   const isAsyncFn =
     ts.isFunctionExpression(fn) && (fn.modifiers ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
   if (isAsyncFn && stat.name.type === 'IndexName') {
     return factory.createExpressionStatement(
       factory.createAssignment(
         factory.createPropertyAccessExpression(
-          factory.createAsExpression(
-            compileExpr(stat.name.expr, ctx),
-            factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword),
+          factory.createParenthesizedExpression(
+            factory.createAsExpression(
+              factory.createAsExpression(
+                compileExpr(stat.name.expr, ctx),
+                factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
+              ),
+              factory.createTypeReferenceNode('Record', [
+                factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword),
+                factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
+              ]),
+            ),
           ),
           factory.createIdentifier(propertyName(stat.name.index)),
         ),
@@ -1850,7 +2116,19 @@ function compileIf(stat: IfStat, ctx: CompileContext): ts.Statement {
 
 function compileFor(stat: ForStat, ctx: CompileContext): ts.Statement {
   // Lua: `for i = from, to, step do … end`. step defaults to 1.
-  const idName = safeIdentifier(stat.var.name);
+  const baseName = safeIdentifier(stat.var.name);
+  // If `from`/`to`/`step` references an outer local with the same name
+  // (`for i = i, 10 do`), rename the loop var so JS `let i = i` doesn't TDZ.
+  let headerRefsLoopVar = false;
+  for (const bound of [stat.from, stat.to, stat.step]) {
+    if (!bound) continue;
+    walkLuauNodes(bound, (n) => {
+      if (n.type === 'Local' && 'name' in n && (n as { name: string }).name === stat.var.name) {
+        headerRefsLoopVar = true;
+      }
+    });
+  }
+  const idName = headerRefsLoopVar ? ctx.freshIdentifier(baseName) : baseName;
   const id = factory.createIdentifier(idName);
   // rbxts: an `unknown`-typed bound (`for i = 1, n` with untyped `n`)
   // leaves `i` itself `unknown` and trips TS2365 on the `<=` guard.
@@ -1870,6 +2148,7 @@ function compileFor(stat: ForStat, ctx: CompileContext): ts.Statement {
   const body = ctx.withScope(() => {
     ctx.defineLocal(stat.var.name, 'number');
     ctx.noteDeclaredTypeKind(stat.var.name, 'number');
+    if (headerRefsLoopVar) ctx.setLocalJsName(stat.var.name, idName);
     const inner = compileBlockBody(stat.body, ctx);
     ctx.restoreBinding(stat.var.name, prevBinding);
     // Anti-DoS guard: bail on non-finite loop var (Infinity/NaN). Skip in
@@ -1896,20 +2175,26 @@ function compileFor(stat: ForStat, ctx: CompileContext): ts.Statement {
   });
 
   // Fast path: if `step` is a numeric literal (or absent — Lua default
-  // is 1), emit a clean `for (let i = from; i <= to; i += step)`. The
-  // step direction is statically known so we don't need the runtime guard.
-  // Runtime-expression steps (e.g. `for i = 1, 10, x`) fall through to
-  // the slow path since direction can flip per-call.
+  // is 1), emit a clean `for (let i = from; i <= to; i += step)`. Hoist `to`
+  // into the loop initializer only when `to` is side-effectful (contains a
+  // call) or references a variable/field mutated inside the loop body.
   const stepLiteral = stepExpr === null ? 1 : literalNumber(stepExpr);
+  const needsHoistTo = literalNumber(toExpr) === null && forBoundNeedsHoist(stat.to, stat.body);
   if (stepLiteral !== null && Number.isFinite(stepLiteral) && stepLiteral > 0) {
-    const initializer = factory.createVariableDeclarationList(
-      [factory.createVariableDeclaration(id, undefined, undefined, fromExpr)],
-      ts.NodeFlags.Let,
-    );
+    const decls: ts.VariableDeclaration[] = [
+      factory.createVariableDeclaration(id, undefined, undefined, fromExpr),
+    ];
+    let limitExpr: ts.Expression = toExpr;
+    if (needsHoistTo) {
+      const toLocal = factory.createIdentifier(`__for_${idName}_to`);
+      decls.push(factory.createVariableDeclaration(toLocal, undefined, undefined, toExpr));
+      limitExpr = toLocal;
+    }
+    const initializer = factory.createVariableDeclarationList(decls, ts.NodeFlags.Let);
     const condition = factory.createBinaryExpression(
       id,
       ts.SyntaxKind.LessThanEqualsToken,
-      toExpr,
+      limitExpr,
     );
     const incrementor = stepLiteral === 1
       ? factory.createPostfixUnaryExpression(id, ts.SyntaxKind.PlusPlusToken)
@@ -1921,14 +2206,20 @@ function compileFor(stat: ForStat, ctx: CompileContext): ts.Statement {
     return factory.createForStatement(initializer, condition, incrementor, body);
   }
   if (stepLiteral !== null && Number.isFinite(stepLiteral) && stepLiteral < 0) {
-    const initializer = factory.createVariableDeclarationList(
-      [factory.createVariableDeclaration(id, undefined, undefined, fromExpr)],
-      ts.NodeFlags.Let,
-    );
+    const decls: ts.VariableDeclaration[] = [
+      factory.createVariableDeclaration(id, undefined, undefined, fromExpr),
+    ];
+    let limitExpr: ts.Expression = toExpr;
+    if (needsHoistTo) {
+      const toLocal = factory.createIdentifier(`__for_${idName}_to`);
+      decls.push(factory.createVariableDeclaration(toLocal, undefined, undefined, toExpr));
+      limitExpr = toLocal;
+    }
+    const initializer = factory.createVariableDeclarationList(decls, ts.NodeFlags.Let);
     const condition = factory.createBinaryExpression(
       id,
       ts.SyntaxKind.GreaterThanEqualsToken,
-      toExpr,
+      limitExpr,
     );
     // TS factory rejects negative numeric literals — `i -= |step|` reads
     // cleaner anyway. Special-case the common -1 step into `i--`.
@@ -2309,6 +2600,19 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
       iterableSource = (stat.values[0]! as { args: Expr[] }).args[0]!;
       userWantsPairs = (stat.values[0]!.func as { name: string }).name === 'pairs';
     }
+    const userWantsIpairs =
+      stat.values.length === 1
+      && stat.values[0]!.type === 'Call'
+      && stat.values[0]!.func.type === 'Global'
+      && (stat.values[0]!.func as { name: string }).name === 'ipairs'
+      && (stat.values[0]! as { args: Expr[] }).args.length === 1;
+    const isDirectIteratorCall = (() => {
+      if (iterableSource || stat.values.length !== 1) return false;
+      const v = stat.values[0]!;
+      if (v.type !== 'Call' || v.func.type !== 'IndexName') return false;
+      const idx = v.func.index;
+      return idx === 'gmatch' || idx === 'codes';
+    })();
     const iterableExpr = iterableSource
       ? compileExpr(iterableSource, ctx)
       : stat.values.length === 1
@@ -2353,10 +2657,10 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
     const prevBindings = stat.vars.map((v) => ctx.snapshotBinding(v.name));
     const bodyStatements = ctx.withScope(() => {
       stat.vars.forEach((v, i) => {
-        // `for i, v in ipairs(t)` — @rbxts/types declares the ipairs
-        // index slot as `number`, so TS sees `i: number` directly.
-        const isIpairsIndex = !userWantsPairs && stat.vars.length >= 2 && i === 0;
-        const isValueSlot = stat.vars.length === 1 ? i === 0 : i === 1;
+        // `for i, v in ipairs(t)` and `for i in ipairs(t)` — @rbxts/types declares
+        // the ipairs index slot as `number`, so TS sees `i: number` directly.
+        const isIpairsIndex = !userWantsPairs && !isDirectIteratorCall && (stat.vars.length >= 2 || userWantsIpairs) && i === 0;
+        const isValueSlot = (stat.vars.length === 1 && !iterableSource) ? i === 0 : i === 1;
         if (declaredElement && isValueSlot) {
           ctx.defineLocal(v.name, typeFromAnnotation(ctx.resolveAlias(declaredElement)));
           bindDeclaredAnnotation(v.name, declaredElement, ctx);
@@ -2376,7 +2680,7 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
       // `signalReceiverIsTypedEvent`) see the same class TS sees — without
       // this, `c:IsA("BasePart")` Record-routes despite `c: Instance`.
       if (canUseClassElement && elementFact?.kind === 'class') {
-        const valueVar = stat.vars.length === 1 ? stat.vars[0]! : stat.vars[1];
+        const valueVar = (stat.vars.length === 1 && !iterableSource) ? stat.vars[0]! : stat.vars[1];
         if (valueVar) ctx.tsTypedClassLocal.set(valueVar.name, elementFact.name);
       }
       // Mark Pass-5 typed vars as shape-typed so downstream member-access
@@ -2417,12 +2721,8 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
     const castedIterable = declaredElement
       ? iterableExpr
       : assertExpression(iterableExpr, factory.createArrayTypeNode(elementType));
-    if (stat.vars.length === 1) {
-      // `for v in arr do` — single binding, value-only iteration.
-      // Pass 5: when we have a synthesized type for this var, annotate
-      // the destructure variable directly. TS narrows the binding to
-      // the named type and downstream `.X.Y` access skips Record
-      // routing without changing the iterable's element type.
+    if (stat.vars.length === 1 && !iterableSource) {
+      // `for v in arr do` or `for w in string.gmatch(...) do` — single binding.
       const singleVarName = stat.vars[0]!.name;
       const singleVarType = loopVarTypeMap?.get(singleVarName);
       return [
@@ -2437,18 +2737,30 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
             )],
             ts.NodeFlags.Const,
           ),
-          castedIterable,
+          isDirectIteratorCall ? iterableExpr : castedIterable,
           factory.createBlock(bodyStatements, true),
         ),
       ];
     }
-    // Two-binding `for k, v in ...`: ipairs for array iteration, pairs for
-    // dict. `pairs(... as any)` widens both destructured slots to `any`.
+    // Two-binding (or 1-binding `pairs`/`ipairs`): emit destructuring `for-of`.
     const binding = factory.createArrayBindingPattern(
       forInNames.map((name) =>
         factory.createBindingElement(undefined, undefined, factory.createIdentifier(name)),
       ),
     );
+    if (isDirectIteratorCall) {
+      return [
+        factory.createForOfStatement(
+          undefined,
+          factory.createVariableDeclarationList(
+            [factory.createVariableDeclaration(binding, undefined, undefined, undefined)],
+            ts.NodeFlags.Const,
+          ),
+          iterableExpr,
+          factory.createBlock(bodyStatements, true),
+        ),
+      ];
+    }
     const iteratorFn = userWantsPairs ? 'pairs' : 'ipairs';
     if (userWantsPairs) ctx.useAmbient('pairs');
     const iterCall = factory.createCallExpression(
@@ -2456,7 +2768,7 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
       undefined,
       [
         userWantsPairs
-          // pairs() expects an object — cast through `any` to
+          // pairs() expects an object — bridge through `_LuauValue` to
           // tolerate the Luau record-as-array idiom (`{[1]=…, ["k"]=…}`).
           ? (() => {
               const src = iterableSource ?? (stat.values.length === 1 ? stat.values[0]! : null);
@@ -2474,7 +2786,7 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
     // synthesized type so the destructure binding picks them up
     // directly. For ipairs the first slot is the numeric index; for
     // pairs the first slot is the key (string or arbitrary), so it
-    // stays `unknown` unless Pass 5 synthesized a type for it.
+    // stays `_LuauValue` unless Pass 5 synthesized a type for it.
     const tupleSlot = (i: number): ts.TypeNode => {
       const v = stat.vars[i];
       if (declaredElement && i === 1) return compileType(declaredElement);
@@ -2485,13 +2797,6 @@ function compileForIn(stat: ForInStat, ctx: CompileContext): ts.Statement[] {
       }
       return dynTypeNode();
     };
-    // Keep the iterable typed as tuple entries. A bare `any` iterable
-    // makes roblox-ts assert when lowering the binding pattern. On the
-    // ipairs path, we need the tuple cast too when Pass 5 contributes a
-    // var type — otherwise the destructure pulls the element type from
-    // the upstream `Array<_LuauChild>` and `tsShapeTypedLocal` would
-    // mislead downstream gates into skipping Record routing without an
-    // actual narrowed type.
     const needsTupleCast = userWantsPairs || (loopVarTypeMap && loopVarTypeMap.size > 0);
     const iterableForFor: ts.Expression = needsTupleCast
       ? assertExpression(
@@ -2717,6 +3022,25 @@ function compileForInFastPath(
       );
       pushConst(valVar.name, factory.createElementAccessExpression(arrayName, indexName));
     }
+    // Lua `ipairs` stops at the first `nil` hole.
+    loopBody.unshift(
+      factory.createIfStatement(
+        factory.createBinaryExpression(
+          factory.createBinaryExpression(
+            factory.createElementAccessExpression(arrayName, indexName),
+            ts.SyntaxKind.EqualsEqualsEqualsToken,
+            factory.createIdentifier('undefined'),
+          ),
+          ts.SyntaxKind.BarBarToken,
+          factory.createBinaryExpression(
+            factory.createElementAccessExpression(arrayName, indexName),
+            ts.SyntaxKind.EqualsEqualsEqualsToken,
+            factory.createNull(),
+          ),
+        ),
+        factory.createBreakStatement(),
+      ),
+    );
     loopBody.push(...bodyStatements);
     const loop = factory.createForStatement(
       factory.createVariableDeclarationList(
@@ -3003,12 +3327,14 @@ function buildAssignmentStatement(
   }
   if (target.type === 'IndexExpr') {
     const indexExpr = target.index;
-    // Literal numeric: `t[1] = v` → `t[0] = v`.
+    // Literal numeric: `t[1] = v` → `t[0] = v` for arrays/unknown tables,
+    // preserving exact keys for dictionary tables (`{ [3582943767] = 100 }`).
     if (
       (indexExpr.type === 'ConstantNumber' || indexExpr.type === 'ConstantInteger')
       && typeof (indexExpr as { value: number }).value === 'number'
     ) {
-      const n = (indexExpr as { value: number }).value - 1;
+      const rawNum = (indexExpr as { value: number }).value;
+      const n = receiverIsDictTable(target.expr, ctx) ? rawNum : rawNum - 1;
       const lit = n < 0
         ? factory.createPrefixUnaryExpression(
             ts.SyntaxKind.MinusToken,
@@ -3451,40 +3777,116 @@ function compileAssign(stat: AssignStat, ctx: CompileContext): ts.Statement[] {
   if (stat.vars.some(containsErr) || stat.values.some(containsErr)) {
     return [];
   }
-  // Single RHS call with multiple LHS → destructuring assignment.
-  if (stat.vars.length > 1 && stat.values.length === 1 && stat.values[0]?.type === 'Call') {
-    const targets = stat.vars.map((v) => compileExpr(v, ctx));
-    // The RHS call genuinely consumes the multi-return tuple; suppress
-    // the rbxts-mode single-value auto-extraction (`(string.gsub(...))[0]`).
-    const savedMR = ctx.preferMultiReturn;
-    ctx.preferMultiReturn = true;
-    const rawRhs = compileExpr(stat.values[0]!, ctx);
-    ctx.preferMultiReturn = savedMR;
+  // Multiple LHS with trailing multi-return Call or Varargs → destructuring assignment.
+  const lastAssignVal = stat.values[stat.values.length - 1];
+  const isTrailingMultiAssign =
+    stat.vars.length > 1
+    && stat.values.length >= 1
+    && stat.values.length < stat.vars.length
+    && (lastAssignVal?.type === 'Call' || lastAssignVal?.type === 'Varargs');
+  if (isTrailingMultiAssign && lastAssignVal) {
+    const isSingleCall = stat.values.length === 1 && lastAssignVal.type === 'Call';
+    const isSingleVarargs = stat.values.length === 1 && lastAssignVal.type === 'Varargs';
     const assignmentTupleType = factory.createTupleTypeNode(
       stat.vars.map((target) =>
         target.type === 'Local'
-          ? factory.createTypeQueryNode(factory.createIdentifier(safeIdentifier(target.name)))
+          ? factory.createTypeQueryNode(factory.createIdentifier(ctx.getLocalJsName(target.name) ?? safeIdentifier(target.name)))
           : factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
       ),
     );
-    const valueExpr = ctx.compatMode === 'rbxts'
-      ? assertExpression(rawRhs, assignmentTupleType)
-      : factory.createCallExpression(
-          factory.createIdentifier(ctx.use('multiret')),
-          undefined,
-          [rawRhs],
-        );
+    let valueExpr: ts.Expression;
+    if (isSingleCall) {
+      const savedMR = ctx.preferMultiReturn;
+      ctx.preferMultiReturn = true;
+      const rawRhs = compileExpr(lastAssignVal, ctx);
+      ctx.preferMultiReturn = savedMR;
+      valueExpr = ctx.compatMode === 'rbxts'
+        ? assertExpression(rawRhs, assignmentTupleType)
+        : factory.createCallExpression(
+            factory.createIdentifier(ctx.use('multiret')),
+            undefined,
+            [rawRhs],
+          );
+    } else if (isSingleVarargs) {
+      valueExpr = ctx.compatMode === 'rbxts'
+        ? assertExpression(factory.createIdentifier('__varargs'), assignmentTupleType)
+        : factory.createIdentifier('__varargs');
+    } else {
+      const prefix = stat.values.slice(0, -1).map((e) => compileExpr(e, ctx));
+      let tailArr: ts.Expression;
+      if (lastAssignVal.type === 'Varargs') {
+        tailArr = factory.createIdentifier('__varargs');
+      } else {
+        const savedMR = ctx.preferMultiReturn;
+        ctx.preferMultiReturn = true;
+        const rawTail = compileExpr(lastAssignVal, ctx);
+        ctx.preferMultiReturn = savedMR;
+        tailArr = ctx.compatMode === 'rbxts'
+          ? assertExpression(rawTail, factory.createArrayTypeNode(dynTypeNode()))
+          : factory.createCallExpression(
+              factory.createIdentifier(ctx.use('multiret')),
+              undefined,
+              [rawTail],
+            );
+      }
+      const combined = factory.createArrayLiteralExpression(
+        [...prefix, factory.createSpreadElement(tailArr)],
+        false,
+      );
+      valueExpr = ctx.compatMode === 'rbxts'
+        ? assertExpression(combined, assignmentTupleType)
+        : combined;
+    }
+    const compiledTargets = stat.vars.map((v) => compileLValue(v, ctx));
+    const allValidDestructureTargets = compiledTargets.every((t, idx) => {
+      const src = stat.vars[idx]!;
+      // In native mode, dynamic `t[k]` must go through `luaIndexSet`, never
+      // destructuring LHS (`luaIndex(t, k)` is a call, invalid TS2364).
+      if (
+        ctx.compatMode !== 'rbxts'
+        && src.type === 'IndexExpr'
+        && src.index.type !== 'ConstantNumber'
+        && src.index.type !== 'ConstantInteger'
+        && src.index.type !== 'ConstantString'
+      ) {
+        return false;
+      }
+      return ts.isIdentifier(t) || ts.isPropertyAccessExpression(t) || ts.isElementAccessExpression(t);
+    });
     for (const target of stat.vars) {
       if (target.type === 'Local') ctx.assignLocal(target.name, 'unknown');
     }
-    return [
-      factory.createExpressionStatement(
-        factory.createAssignment(
-          factory.createArrayLiteralExpression(targets),
-          valueExpr,
+    if (allValidDestructureTargets) {
+      return [
+        factory.createExpressionStatement(
+          factory.createAssignment(
+            factory.createArrayLiteralExpression(compiledTargets),
+            valueExpr,
+          ),
         ),
+      ];
+    }
+    // At least one target isn't a plain JS destructuring LHS (e.g. `t[k], x = pair()`).
+    // Destructure into temporary locals, then emit `buildAssignmentStatement` per target.
+    const tmpIds = stat.vars.map(() => factory.createIdentifier(ctx.freshIdentifier('__mr')));
+    const destructDecl = factory.createVariableStatement(
+      undefined,
+      factory.createVariableDeclarationList(
+        [factory.createVariableDeclaration(
+          factory.createArrayBindingPattern(
+            tmpIds.map((id) => factory.createBindingElement(undefined, undefined, id)),
+          ),
+          undefined,
+          undefined,
+          valueExpr,
+        )],
+        ts.NodeFlags.Const,
       ),
-    ];
+    );
+    const writes = stat.vars.map((target, idx) =>
+      buildAssignmentStatement(target, tmpIds[idx]!, ctx),
+    );
+    return [destructDecl, ...writes];
   }
   // rbxts: single-LHS, single-RHS, RHS is a LuaTuple-returning call (the
   // `string.gsub` / `string.find` / `string.match` family or pcall) — emit
@@ -3518,11 +3920,83 @@ function compileAssign(stat: AssignStat, ctx: CompileContext): ts.Statement[] {
   // also enrol the bound local in `tsTypedPrimitiveLocal`, we tag it
   // when entering that branch. Handled inline below.
   const stmts: ts.Statement[] = [];
+  // Parallel assignment (`a, b = b, a` or `t.x, y = y, t.x`): in Luau all RHS
+  // expressions evaluate before any LHS is written. Detect when an earlier
+  // LHS could alias a later RHS, and pre-evaluate RHS into temps (or emit
+  // `[a, b] = [b, a]` for simple non-rbxts identifier swaps).
+  let parallelTempIds: ts.Identifier[] | null = null;
+  if (stat.vars.length > 1) {
+    const writtenNames = new Set<string>();
+    let hasMemoryWrite = false;
+    let hazard = false;
+    for (let i = 0; i < stat.vars.length; i += 1) {
+      const rhs = stat.values[i];
+      if (i > 0 && rhs) {
+        walkLuauNodes(rhs, (n) => {
+          if (hazard) return;
+          if ((n.type === 'Local' || n.type === 'Global') && 'name' in n && writtenNames.has((n as { name: string }).name)) {
+            hazard = true;
+          } else if (hasMemoryWrite && (n.type === 'IndexName' || n.type === 'IndexExpr' || n.type === 'Call')) {
+            hazard = true;
+          }
+        });
+      }
+      const lhs = stat.vars[i]!;
+      if (lhs.type === 'Local' || lhs.type === 'Global') {
+        writtenNames.add((lhs as { name: string }).name);
+      } else {
+        hasMemoryWrite = true;
+      }
+    }
+    if (hazard) {
+      // Fast-path clean `[a, b] = [b, a]` in native mode when all targets are simple locals/globals.
+      const allSimpleIdent =
+        ctx.compatMode !== 'rbxts'
+        && stat.vars.every((v) => v.type === 'Local' || v.type === 'Global')
+        && stat.values.length <= stat.vars.length;
+      if (allSimpleIdent) {
+        const lhsIds = stat.vars.map((v) => compileLValue(v, ctx));
+        const rhsExprs = stat.vars.map((_, idx) =>
+          stat.values[idx] ? compileExpr(stat.values[idx]!, ctx) : factory.createIdentifier('undefined'),
+        );
+        for (let idx = 0; idx < stat.vars.length; idx += 1) {
+          const target = stat.vars[idx]!;
+          if (target.type === 'Local') {
+            ctx.assignLocal(target.name, stat.values[idx] ? staticTypeOfExpr(stat.values[idx]!, ctx) : 'nil');
+          }
+        }
+        return [
+          factory.createExpressionStatement(
+            factory.createAssignment(
+              factory.createArrayLiteralExpression(lhsIds, false),
+              factory.createArrayLiteralExpression(rhsExprs, false),
+            ),
+          ),
+        ];
+      }
+      parallelTempIds = [];
+      const tempDecls: ts.VariableDeclaration[] = [];
+      for (let i = 0; i < stat.vars.length; i += 1) {
+        const tmpId = factory.createIdentifier(ctx.freshIdentifier('__assign'));
+        parallelTempIds.push(tmpId);
+        const compiled = stat.values[i]
+          ? compileExpr(stat.values[i]!, ctx)
+          : factory.createIdentifier('undefined');
+        tempDecls.push(factory.createVariableDeclaration(tmpId, undefined, undefined, compiled));
+      }
+      stmts.push(
+        factory.createVariableStatement(
+          undefined,
+          factory.createVariableDeclarationList(tempDecls, ts.NodeFlags.Const),
+        ),
+      );
+    }
+  }
+  const nilFallbackExpr: Expr = { type: 'ConstantNil', loc: stat.loc } as unknown as Expr;
   for (let i = 0; i < stat.vars.length; i += 1) {
     const target = stat.vars[i]!;
-    const value = stat.values[i];
-    if (!value) continue;
-    let valueExpr = compileExpr(value, ctx);
+    const value = stat.values[i] ?? nilFallbackExpr;
+    let valueExpr = parallelTempIds ? parallelTempIds[i]! : compileExpr(value, ctx);
     // rbxts Phase 3e: when target is `self.X` (a class field) and the
     // class-shape pass synthesized a field type, cast RHS through that
     // shape so `self._query_pages = call()` (RHS unknown) doesn't fail
@@ -3644,7 +4118,13 @@ function compileAssign(stat: AssignStat, ctx: CompileContext): ts.Statement[] {
     const targetTrackedType = target.type === 'Local'
       ? ctx.lookupLocal((target as { name: string }).name)
       : 'unknown';
-    if (target.type === 'Local') ctx.assignLocal(target.name, staticTypeOfExpr(value, ctx));
+    if (target.type === 'Local') {
+      ctx.assignLocal(target.name, staticTypeOfExpr(value, ctx));
+      if (!isNonArrayTableLiteral(value)) {
+        ctx.tsDictTableLocal.delete(target.name);
+        ctx.localTableFieldTypes.delete(target.name);
+      }
+    }
     // rbxts: cast RHS through the local's inferred shape so an unknown
     // source still satisfies the declared shape.
     if (ctx.compatMode === 'rbxts' && target.type === 'Local') {
@@ -3778,7 +4258,7 @@ function compileAssign(stat: AssignStat, ctx: CompileContext): ts.Statement[] {
     }
     // Non-literal numeric `tbl[k] = v` routes through luaIndexSet (plain
     // `=` would emit `luaIndex(tbl, k) = v`, not a valid lvalue).
-    const writeStmt = buildAssignmentStatement(target, valueExpr, ctx, stat.values[i]);
+    const writeStmt = buildAssignmentStatement(target, valueExpr, ctx, stat.values[i] ?? nilFallbackExpr);
     stmts.push(writeStmt);
     // `_G["X"] = v` mirrors to the matching local since our _G is a plain
     // object and a later bare `X(...)` would read the predecl (undefined).
@@ -3804,6 +4284,11 @@ function compileAssign(stat: AssignStat, ctx: CompileContext): ts.Statement[] {
       );
     }
   }
+  // Evaluate excess RHS expressions beyond `stat.vars.length` so their side
+  // effects still execute (Lua evaluates all RHS expressions).
+  for (let i = stat.vars.length; i < stat.values.length; i += 1) {
+    stmts.push(factory.createExpressionStatement(compileExpr(stat.values[i]!, ctx)));
+  }
   return stmts;
 }
 
@@ -3824,40 +4309,34 @@ function compileCompoundAssign(stat: CompoundAssignStat, ctx: CompileContext): t
   // emit `luaIndex(t, k) += v`, which is not a valid TS lvalue. Expand to
   // `luaIndexSet(t, k, luaIndex(t, k) <op> v)` so reads + writes both go
   // through the array-vs-dict helper.
-  const newValue =
-    stat.op === '..'
-      ? factory.createCallExpression(
-          factory.createIdentifier(ctx.use('luaConcat')),
-          undefined,
-          [target, value],
-        )
-      : stat.op === '//'
-        ? factory.createCallExpression(
-            factory.createIdentifier(ctx.use('luaIdiv')),
-            undefined,
-            [target, value],
-          )
-        : compileBinary(stat.op, target, value, ctx, stat.var, stat.value);
-  if (
+  const isDynamicIndex =
     stat.var.type === 'IndexExpr'
     && stat.var.index.type !== 'ConstantNumber'
     && stat.var.index.type !== 'ConstantInteger'
-    && stat.var.index.type !== 'ConstantString'
+    && stat.var.index.type !== 'ConstantString';
+  const op = compoundAssignToken(stat.op);
+  // In native mode, plain `+=`/`-=`/`*=`/`/=`/`**=` on simple lvalues can emit
+  // the compound operator directly without importing unused `luaAdd` helpers.
+  // `%` must NOT use JS `%=` (JS truncates toward 0; Lua floors toward -∞).
+  if (
+    !isDynamicIndex
+    && ctx.compatMode !== 'rbxts'
+    && op !== undefined
+    && stat.op !== '..'
+    && stat.op !== '//'
+    && stat.op !== '%'
   ) {
+    return factory.createExpressionStatement(
+      factory.createBinaryExpression(compileLValue(stat.var, ctx), op, value),
+    );
+  }
+  const newValue = compileBinary(stat.op, target, value, ctx, stat.var, stat.value);
+  if (isDynamicIndex) {
     return buildAssignmentStatement(stat.var, newValue, ctx);
   }
-  const op = compoundAssignToken(stat.op);
-  if (op !== undefined && stat.op !== '..' && stat.op !== '//') {
-    // rbxts: expand to `target = target <op> value` so compileBinary's
-    // operand widening fires (unknown += unknown would TS18046).
-    if (ctx.compatMode === 'rbxts') {
-      return factory.createExpressionStatement(
-        factory.createAssignment(compileLValue(stat.var, ctx), newValue),
-      );
-    }
-    return factory.createExpressionStatement(factory.createBinaryExpression(target, op, value));
-  }
-  return factory.createExpressionStatement(factory.createAssignment(target, newValue));
+  return factory.createExpressionStatement(
+    factory.createAssignment(compileLValue(stat.var, ctx), newValue),
+  );
 }
 
 function compoundAssignToken(op: string): ts.BinaryOperator | undefined {
@@ -4005,16 +4484,27 @@ function compileFunctionShape(
     && fn.args.length > 0
     && (fn.args[0]!.name === 'self' || fn.args[0]!.name === '_');
   const hasSelf = fn.self !== null || implicitSelf;
+  const explicitSelfAnnotation = implicitSelf ? fn.args[0]?.annotation : fn.self?.annotation;
+  const compiledExplicitSelf = explicitSelfAnnotation ? compileType(explicitSelfAnnotation) : undefined;
+  const hasConcreteSelfAnnotation =
+    compiledExplicitSelf !== undefined && compiledExplicitSelf.kind !== ts.SyntaxKind.UnknownKeyword;
+  const selfIsDynInRbxts = hasSelf && ctx.compatMode === 'rbxts' && !hasConcreteSelfAnnotation;
   if (hasSelf) {
-    // `this: any` — setmetatable instance shape doesn't survive translation,
-    // and `unknown` would reject every `self.field` access in the body.
+    // Prefer an explicit self annotation when provided; in rbxts mode emit
+    // `this: unknown` (no-any clean, matching `_LuauMethod`) and rebind
+    // `const self = this as _LuauValue` in the body.
+    const thisType = hasConcreteSelfAnnotation
+      ? compiledExplicitSelf!
+      : ctx.compatMode === 'rbxts'
+        ? factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)
+        : factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword);
     params.push(
       factory.createParameterDeclaration(
         undefined,
         undefined,
         factory.createIdentifier('this'),
         undefined,
-        factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword),
+        thisType,
       ),
     );
   }
@@ -4168,12 +4658,22 @@ function compileFunctionShape(
       for (const n of dynParams) ctx.noteDeclaredTypeKind(n, 'dyn');
     }
     if (fn.vararg) ctx.defineLocal('__varargs', 'unknown');
-    if (hasSelf) ctx.defineLocal('self', 'unknown');
+    if (hasSelf) {
+      ctx.defineLocal('self', 'unknown');
+      if (selfIsDynInRbxts) {
+        ctx.noteDeclaredTypeKind('self', 'dyn');
+      } else if (explicitSelfAnnotation) {
+        ctx.noteDeclaredType('self', explicitSelfAnnotation);
+      }
+    }
     const bodyStatements = [
       ...dynParamPrologue(realArgs.filter((a) => dynParams.has(a.name)).map((a) => a.name)),
       ...compileBlockBody(fn.body, ctx),
     ];
     if (hasSelf && statementsReferenceSelf(bodyStatements)) {
+      const selfInit: ts.Expression = selfIsDynInRbxts
+        ? factory.createAsExpression(factory.createIdentifier('this'), dynTypeNode())
+        : factory.createIdentifier('this');
       bodyStatements.unshift(
         factory.createVariableStatement(
           undefined,
@@ -4183,7 +4683,7 @@ function compileFunctionShape(
                 factory.createIdentifier('self'),
                 undefined,
                 undefined,
-                factory.createIdentifier('this'),
+                selfInit,
               ),
             ],
             ts.NodeFlags.Const,
@@ -4947,6 +5447,20 @@ function staticTypeOfExpr(expr: Expr, ctx: CompileContext): StaticValueType {
         }
         if (prop) return 'unknown';
       }
+      // Plain table literals (or locals initialized to plain table literals)
+      // carry their own record field types — never apply the Roblox
+      // `VECTOR3_PROPS`/`CFrame` heuristic to `{ Size = 10 }`.
+      if (expr.expr.type === 'Local' && ctx.localTableFieldTypes.has(expr.expr.name)) {
+        return ctx.localTableFieldTypes.get(expr.expr.name)!.get(expr.index) ?? 'unknown';
+      }
+      if (expr.expr.type === 'Table') {
+        for (const item of expr.expr.items) {
+          if (item.kind === 'Record' && item.key?.type === 'ConstantString' && (item.key as { value: string }).value === expr.index) {
+            return staticTypeOfExpr(item.value, ctx);
+          }
+        }
+        return 'unknown';
+      }
       const VECTOR3_PROPS = new Set([
         'Position', 'Size', 'Velocity',
         'AssemblyLinearVelocity', 'AssemblyAngularVelocity',
@@ -5548,7 +6062,8 @@ function compileExpr(expr: Expr, ctx: CompileContext): ts.Expression {
         (indexExpr.type === 'ConstantNumber' || indexExpr.type === 'ConstantInteger')
         && typeof (indexExpr as { value: number }).value === 'number'
       ) {
-        const n = (indexExpr as { value: number }).value - 1;
+        const rawNum = (indexExpr as { value: number }).value;
+        const n = receiverIsDictTable(expr.expr, ctx) ? rawNum : rawNum - 1;
         const lit = n < 0
           ? factory.createPrefixUnaryExpression(
               ts.SyntaxKind.MinusToken,
@@ -5654,9 +6169,12 @@ function compileExpr(expr: Expr, ctx: CompileContext): ts.Expression {
       return compileTableExpr(expr, ctx);
     case 'TypeAssertion': {
       const targetTy = compileType(expr.annotation);
+      const isLuauAny =
+        targetTy.kind === ts.SyntaxKind.AnyKeyword
+        || (expr.annotation.type === 'TypeReference' && !expr.annotation.prefix && expr.annotation.name === 'any');
       if (
         ctx.compatMode === 'rbxts'
-        && targetTy.kind === ts.SyntaxKind.AnyKeyword
+        && isLuauAny
         && expr.expr.type === 'Table'
         && expr.expr.items.length === 0
       ) {
@@ -5850,7 +6368,10 @@ function compileBinaryExpr(expr: Extract<Expr, { type: 'Binary' }>, ctx: Compile
     } else if (ctx.compatMode === 'rbxts') {
       castType = factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword);
     } else {
-      castType = factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword);
+      castType = factory.createTypeReferenceNode('Record', [
+        factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword),
+        factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
+      ]);
     }
     right = factory.createAsExpression(
       factory.createObjectLiteralExpression([], false),
@@ -5941,8 +6462,10 @@ function compileBinaryExpr(expr: Extract<Expr, { type: 'Binary' }>, ctx: Compile
         return direct;
       }
       if (expr.op === '//') {
+        const floorObj = ctx.compatMode === 'rbxts' ? 'math' : 'Math';
+        if (ctx.compatMode === 'rbxts') ctx.useAmbient('math');
         return factory.createCallExpression(
-          factory.createPropertyAccessExpression(factory.createIdentifier('Math'), 'floor'),
+          factory.createPropertyAccessExpression(factory.createIdentifier(floorObj), 'floor'),
           undefined,
           [factory.createBinaryExpression(left, ts.SyntaxKind.SlashToken, right)],
         );
@@ -6242,11 +6765,24 @@ function compileBinary(
       return factory.createBinaryExpression(left, direct, right);
     }
     if (op === '//') {
-      // `Math.floor(a / b)` — roblox-ts lowers to `math.floor(a / b)`.
+      // `math.floor(a / b)` — `@rbxts/types` exposes `math.floor`, not JS `Math.floor`.
+      ctx.useAmbient('math');
+      const wrapNum = (e: ts.Expression, srcExpr?: Expr) => {
+        if (srcExpr && tsSeesNumber(srcExpr, ctx)) return e;
+        return factory.createParenthesizedExpression(
+          factory.createAsExpression(
+            factory.createAsExpression(
+              e,
+              factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
+            ),
+            factory.createKeywordTypeNode(ts.SyntaxKind.NumberKeyword),
+          ),
+        );
+      };
       return factory.createCallExpression(
-        factory.createPropertyAccessExpression(factory.createIdentifier('Math'), 'floor'),
+        factory.createPropertyAccessExpression(factory.createIdentifier('math'), 'floor'),
         undefined,
-        [factory.createBinaryExpression(left, ts.SyntaxKind.SlashToken, right)],
+        [factory.createBinaryExpression(wrapNum(left, leftExpr), ts.SyntaxKind.SlashToken, wrapNum(right, rightExpr))],
       );
     }
     if (op === '..') {
@@ -6359,10 +6895,11 @@ function compileLogicalBinary(
     factory.createToken(ts.SyntaxKind.ColonToken),
     op === 'and' ? leftId : right,
   );
+  const tParam = factory.createTypeParameterDeclaration(undefined, factory.createIdentifier('T'));
   const arrow = factory.createArrowFunction(
     needsAsync ? ASYNC_MOD : undefined,
-    undefined,
-    [factory.createParameterDeclaration(undefined, undefined, leftId)],
+    [tParam],
+    [factory.createParameterDeclaration(undefined, undefined, leftId, undefined, factory.createTypeReferenceNode('T'))],
     undefined,
     factory.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
     choose,
@@ -7632,12 +8169,14 @@ function compileCall(expr: Extract<Expr, { type: 'Call' }>, ctx: CompileContext)
     );
   }
 
-  // Lua string colon-methods (`s:format(...)` etc): native uses runtime
-  // helper; rbxts rewrites to namespace form (`string.X(s, ...)`).
+  // Lua string colon-methods (`s:format(...)` etc): only rewrite when the
+  // receiver is statically a string, never hijacking user objects/tables
+  // that define their own `:format` / `:find` / `:match` methods.
   if (
     expr.self
     && expr.func.type === 'IndexName'
     && STRING_LIB_METHODS.has(expr.func.index)
+    && staticTypeOfExpr(expr.func.expr, ctx) === 'string'
   ) {
     const methodName = expr.func.index;
     const meta = STRING_LIB_METHODS.get(methodName)!;
@@ -7689,8 +8228,12 @@ function compileCall(expr: Extract<Expr, { type: 'Call' }>, ctx: CompileContext)
       undefined,
       [compileExpr(expr.func.expr, ctx), ...args],
     );
-    return meta.tupleFirst
-      ? factory.createElementAccessExpression(helperCall, 0)
+    return meta.tupleFirst && !ctx.preferMultiReturn
+      ? factory.createElementAccessChain(
+          helperCall,
+          factory.createToken(ts.SyntaxKind.QuestionDotToken),
+          0,
+        )
       : helperCall;
   }
 
@@ -7977,30 +8520,26 @@ function compileCall(expr: Extract<Expr, { type: 'Call' }>, ctx: CompileContext)
       );
     } else {
       const resolved = resolveLooseMethodCastType(expr, ctx);
-      if (resolved.kind === 'class') {
-        const targetType = factory.createTypeReferenceNode(resolved.text, undefined);
-        // When the call returns Instance (or `Instance | undefined`) and
-        // the target is an Instance subclass, the cast `Instance as SubClass`
-        // is a valid downcast in TS — no `as unknown` bridge needed.
-        // Bridge only when target is `_LuauChild` (forbidden alias) or
-        // when the receiver itself returns _LuauChild.
-        const targetIsInstanceSubclass = isInstanceSubclassText(resolved.text);
-        const sourceNeedsBridge =
-          isLuauChildTypeText(resolved.text)
-          || exprEmitsLuauChild(expr.func.expr, ctx)
-          || !targetIsInstanceSubclass;
-        call = factory.createAsExpression(
-          sourceNeedsBridge
-            ? factory.createAsExpression(
-                call,
-                factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
-              )
-            : call,
-          targetType,
-        );
-      } else {
-        call = factory.createAsExpression(call, factory.createKeywordTypeNode(ts.SyntaxKind.AnyKeyword));
-      }
+      const targetType = factory.createTypeReferenceNode(resolved.text, undefined);
+      // When the call returns Instance (or `Instance | undefined`) and
+      // the target is an Instance subclass, the cast `Instance as SubClass`
+      // is a valid downcast in TS — no `as unknown` bridge needed.
+      // Bridge only when target is `_LuauChild` (forbidden alias) or
+      // when the receiver itself returns _LuauChild.
+      const targetIsInstanceSubclass = isInstanceSubclassText(resolved.text);
+      const sourceNeedsBridge =
+        isLuauChildTypeText(resolved.text)
+        || exprEmitsLuauChild(expr.func.expr, ctx)
+        || !targetIsInstanceSubclass;
+      call = factory.createAsExpression(
+        sourceNeedsBridge
+          ? factory.createAsExpression(
+              call,
+              factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword),
+            )
+          : call,
+        targetType,
+      );
     }
   }
   // rbxts: `require(ModuleScript)` is `unknown` per @rbxts/types — cast to
@@ -8461,15 +9000,16 @@ function staticReceiverClass(expr: Expr, ctx: CompileContext): string | undefine
   return undefined;
 }
 
-type LooseMethodResolution =
-  | { kind: 'class'; text: string }
-  | { kind: 'any' };
+type LooseMethodResolution = { kind: 'class'; text: string };
 
 function resolveLooseMethodCastType(
   callExpr: Extract<Expr, { type: 'Call' }>,
   ctx: CompileContext,
 ): LooseMethodResolution {
-  if (callExpr.func.type !== 'IndexName') return { kind: 'any' };
+  if (callExpr.func.type !== 'IndexName') {
+    ctx.useLuauChildType();
+    return { kind: 'class', text: '_LuauChild | undefined' };
+  }
   const method = callExpr.func.index;
   const receiverClass = staticReceiverClass(callExpr.func.expr, ctx);
 
@@ -8506,7 +9046,8 @@ function resolveLooseMethodCastType(
     case 'GetPlayerByUserId':
       return { kind: 'class', text: 'Player' };
     default:
-      return { kind: 'any' };
+      ctx.useLuauChildType();
+      return { kind: 'class', text: '_LuauChild | undefined' };
   }
 }
 
@@ -8590,12 +9131,16 @@ function compileTableExpr(
       true,
     );
   }
-  // Mixed: emit object literal with numeric keys for List items (1-indexed).
+  // Mixed: emit object literal with numeric keys for List items (1-indexed,
+  // counting only List entries rather than total item positions).
+  let listIdx = 1;
   return factory.createObjectLiteralExpression(
-    expr.items.map((i, idx) => {
+    expr.items.map((i) => {
       if (i.kind === 'List') {
+        const key = listIdx;
+        listIdx += 1;
         return factory.createPropertyAssignment(
-          factory.createNumericLiteral(idx + 1),
+          factory.createNumericLiteral(key),
           compileExpr(i.value, ctx),
         );
       }
@@ -9095,7 +9640,8 @@ export async function compile(
         }
       }
       // roblox-ts rejects `export = let`. Flip the matching top-level `let`
-      // to `const` when the export expression is an identifier match.
+      // to `const` ONLY when it has an initializer and is never reassigned;
+      // otherwise keep `let` and export a fresh `const __export = M; export = __export;`.
       if (ctx.compatMode === 'rbxts' && ts.isIdentifier(last.expression)) {
         const exportName = last.expression.text;
         for (let i = 0; i < stmts.length; i++) {
@@ -9108,13 +9654,32 @@ export async function compile(
               ts.isIdentifier(d.name) && d.name.text === exportName,
             )
           ) {
-            stmts[i] = factory.createVariableStatement(
-              s.modifiers,
-              factory.createVariableDeclarationList(
-                s.declarationList.declarations,
-                ts.NodeFlags.Const,
-              ),
-            );
+            const allInitialized = s.declarationList.declarations.every((d) => d.initializer !== undefined);
+            const reassigned = tsStmtsAssignName(stmts.slice(i + 1), exportName);
+            if (allInitialized && !reassigned) {
+              stmts[i] = factory.createVariableStatement(
+                s.modifiers,
+                factory.createVariableDeclarationList(
+                  s.declarationList.declarations,
+                  ts.NodeFlags.Const,
+                ),
+              );
+            } else {
+              const aliasId = factory.createIdentifier(ctx.freshIdentifier('__export'));
+              const aliasDecl = factory.createVariableStatement(
+                undefined,
+                factory.createVariableDeclarationList(
+                  [factory.createVariableDeclaration(aliasId, undefined, undefined, last.expression)],
+                  ts.NodeFlags.Const,
+                ),
+              );
+              stmts.splice(
+                stmts.length - 1,
+                1,
+                aliasDecl,
+                factory.createExportAssignment(undefined, true, aliasId),
+              );
+            }
             break;
           }
         }
@@ -9123,10 +9688,8 @@ export async function compile(
   }
   // Luau scripts may early-exit via `if cond then return end`. TS
   // forbids `return` at module scope (TS1108), so wrap every
-  // statement after the last function declaration in an async IIFE
-  // when ANY non-final return is present. This preserves both Luau's
-  // early-exit semantics and the ability to `await` yielding calls
-  // in the body.
+  // statement after the last function declaration in an IIFE
+  // when ANY non-final return is present.
   if (ctx.compatMode === 'rbxts') {
     const hasNonFinalReturn = (block: ts.Statement[]): boolean => {
       for (let i = 0; i < block.length; i++) {
@@ -9140,18 +9703,20 @@ export async function compile(
     };
     if (hasNonFinalReturn(stmts)) {
       // Hoist only the module-level structural declarations (imports,
-      // type aliases, exports) — these can't legally appear inside an
-      // arrow body. Everything else (functions, classes, vars) gets
-      // wrapped in the IIFE so their references to in-scope locals
-      // stay resolvable AND `return` is legal again.
+      // type aliases, interfaces, export declarations) — these can't legally
+      // appear inside an arrow body. A trailing `export = expr` stays paired
+      // with the IIFE by returning `expr` from the IIFE into `const __export`
+      // so locals declared inside the IIFE remain in scope.
       const hoisted: ts.Statement[] = [];
       const inIIFE: ts.Statement[] = [];
+      let trailingExportAssign: ts.ExportAssignment | null = null;
       for (const s of stmts) {
-        if (
+        if (ts.isExportAssignment(s)) {
+          trailingExportAssign = s;
+        } else if (
           ts.isImportDeclaration(s)
           || ts.isTypeAliasDeclaration(s)
           || ts.isInterfaceDeclaration(s)
-          || ts.isExportAssignment(s)
           || ts.isExportDeclaration(s)
         ) {
           hoisted.push(s);
@@ -9160,24 +9725,57 @@ export async function compile(
         }
       }
       if (inIIFE.length > 0) {
-        const iife = factory.createExpressionStatement(
-          factory.createCallExpression(
+        if (trailingExportAssign) {
+          inIIFE.push(factory.createReturnStatement(trailingExportAssign.expression));
+          const iifeBlock = factory.createBlock(inIIFE, true);
+          const iifeCall = factory.createCallExpression(
             factory.createParenthesizedExpression(
               factory.createArrowFunction(
-                ASYNC_MOD,
+                bodyContainsAwait(iifeBlock) ? ASYNC_MOD : undefined,
                 undefined,
                 [],
                 undefined,
                 factory.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
-                factory.createBlock(inIIFE, true),
+                iifeBlock,
               ),
             ),
             undefined,
             [],
-          ),
-        );
-        stmts.length = 0;
-        stmts.push(...hoisted, iife);
+          );
+          const exportId = factory.createIdentifier(ctx.freshIdentifier('__module'));
+          const exportDecl = factory.createVariableStatement(
+            undefined,
+            factory.createVariableDeclarationList(
+              [factory.createVariableDeclaration(exportId, undefined, undefined, iifeCall)],
+              ts.NodeFlags.Const,
+            ),
+          );
+          stmts.length = 0;
+          stmts.push(
+            ...hoisted,
+            exportDecl,
+            factory.createExportAssignment(undefined, trailingExportAssign.isExportEquals, exportId),
+          );
+        } else {
+          const iife = factory.createExpressionStatement(
+            factory.createCallExpression(
+              factory.createParenthesizedExpression(
+                factory.createArrowFunction(
+                  ASYNC_MOD,
+                  undefined,
+                  [],
+                  undefined,
+                  factory.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
+                  factory.createBlock(inIIFE, true),
+                ),
+              ),
+              undefined,
+              [],
+            ),
+          );
+          stmts.length = 0;
+          stmts.push(...hoisted, iife);
+        }
       }
     }
   }
@@ -9704,7 +10302,9 @@ const HOST_PROVIDED_GLOBALS = new Set([
   // Roblox datatypes (provided by import)
   'Instance',
   'Vector3',
+  'Vector3int16',
   'Vector2',
+  'Vector2int16',
   'CFrame',
   'Color3',
   'UDim',
@@ -9713,6 +10313,7 @@ const HOST_PROVIDED_GLOBALS = new Set([
   'Enum',
   'Ray',
   'Region3',
+  'Region3int16',
   'Rect',
   'NumberRange',
   'NumberSequence',
@@ -9846,7 +10447,9 @@ const AMBIENT_GLOBALS = new Set([
   // configure it, or by the host preamble otherwise.
   'Instance',
   'Vector3',
+  'Vector3int16',
   'Vector2',
+  'Vector2int16',
   'CFrame',
   'Color3',
   'UDim',
@@ -9855,6 +10458,7 @@ const AMBIENT_GLOBALS = new Set([
   'Enum',
   'Ray',
   'Region3',
+  'Region3int16',
   'Rect',
   'NumberRange',
   'NumberSequence',

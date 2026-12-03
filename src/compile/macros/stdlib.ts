@@ -146,13 +146,14 @@ registerMacro(
   'rbxts',
 );
 
-// `table.concat(t, sep)` → `(t as unknown as Array<defined>).join(sep)`.
+// `table.concat(t, sep?)` → `(t as unknown as Array<defined>).join(sep ?? "")`.
 // Bare `t.join(...)` fails when t is Record-typed (`local t = {}`).
+// When slice bounds `i`/`j` are passed, fall through to native `table.concat`.
 registerMacro(
   'table.concat',
   ({ compiledArgs }: MacroArgs) => {
     const [target, sep] = compiledArgs;
-    if (!target) return undefined;
+    if (!target || compiledArgs.length > 2) return undefined;
     const asArrayTarget = factory.createParenthesizedExpression(
       factory.createAsExpression(
         factory.createAsExpression(
@@ -167,7 +168,7 @@ registerMacro(
     return factory.createCallExpression(
       factory.createPropertyAccessExpression(asArrayTarget, factory.createIdentifier('join')),
       undefined,
-      sep ? [sep] : [],
+      [sep ?? factory.createStringLiteral('')],
     );
   },
   'rbxts',

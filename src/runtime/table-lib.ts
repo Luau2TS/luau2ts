@@ -35,6 +35,7 @@ export function tableRemove<T = any>(t: T[], pos?: number): T | undefined {
 }
 
 export function tableConcat(t: unknown[], sep = '', i = 1, j: number = t.length): string {
+  if (i > j) return '';
   if (i < 1 || j > t.length) throw new LuaError(`invalid value (out of range)`);
   const out: string[] = [];
   for (let k = i; k <= j; k += 1) {
@@ -97,13 +98,17 @@ export function tableFind<T = any>(t: T[], value: T, init = 1): number | undefin
   return undefined;
 }
 
-export function tableClear(t: unknown[]): void {
+export function tableClear(t: unknown[] | Record<PropertyKey, unknown>): void {
   checkFrozen(t);
-  t.length = 0;
+  if (Array.isArray(t)) {
+    t.length = 0;
+  } else {
+    for (const k of Object.keys(t)) delete t[k];
+  }
 }
 
-export function tableClone<T = any>(t: T[]): T[] {
-  return [...t];
+export function tableClone<T extends object>(t: T): T {
+  return (Array.isArray(t) ? [...t] : { ...t }) as T;
 }
 
 export function tableFreeze<T extends object>(t: T): T {
@@ -116,16 +121,30 @@ export function tableIsFrozen(t: object): boolean {
   return FROZEN.has(t) || Object.isFrozen(t);
 }
 
-export function tableMove<T = any>(a1: T[], f: number, e: number, dest: number, a2: T[] = a1): T[] {
+export function tableMove<T = unknown>(a1: T[], f: number, e: number, dest: number, a2: T[] = a1): T[] {
   checkFrozen(a2);
   if (e < f) return a2;
-  for (let k = 0; k <= e - f; k += 1) {
-    a2[dest - 1 + k] = a1[f - 1 + k] as T;
+  const count = e - f;
+  if (a1 === a2 && dest > f) {
+    for (let k = count; k >= 0; k -= 1) {
+      a2[dest - 1 + k] = a1[f - 1 + k] as T;
+    }
+  } else {
+    for (let k = 0; k <= count; k += 1) {
+      a2[dest - 1 + k] = a1[f - 1 + k] as T;
+    }
   }
   return a2;
 }
 
-export function tableMaxn(t: Record<number, unknown>): number {
+export function tableMaxn(t: Record<number, unknown> | unknown[]): number {
+  if (Array.isArray(t)) {
+    let max = 0;
+    for (let i = 0; i < t.length; i += 1) {
+      if (t[i] !== undefined && t[i] !== null) max = i + 1;
+    }
+    return max;
+  }
   let max = 0;
   for (const k of Object.keys(t)) {
     const n = Number(k);

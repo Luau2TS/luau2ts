@@ -19,6 +19,8 @@ registerMacro(
       undefined,
       factory.createToken(ts.SyntaxKind.DotDotDotToken),
       'args',
+      undefined,
+      factory.createArrayTypeNode(factory.createKeywordTypeNode(ts.SyntaxKind.UnknownKeyword)),
     );
     return factory.createParenthesizedExpression(
       factory.createArrowFunction(

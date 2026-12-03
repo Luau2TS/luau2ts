@@ -1,3 +1,5 @@
+import { isTruthy } from './truthy.js';
+
 /** Lua-style error object. `message` and optional `level` per Lua semantics. */
 export class LuaError extends Error {
   level: number;
@@ -14,7 +16,7 @@ export function error(message: unknown, level = 1): never {
 }
 
 export function assert<T>(condition: T, message: unknown = 'assertion failed!'): T {
-  if (!condition || condition === false) {
+  if (!isTruthy(condition)) {
     error(message);
   }
   return condition;

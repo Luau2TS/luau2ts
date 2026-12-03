@@ -9,7 +9,12 @@ import type * as P from '../parser/index.js';
 
 interface ScopeInfo {
   declared: Map<string, P.LocalStat>;
+  /** All LocalStats declared in this scope (a single name may be shadowed in the same block). */
+  allStats: P.LocalStat[];
+  /** Names reassigned while already declared in this scope. */
   reassigned: Set<string>;
+  /** Names reassigned BEFORE any local declaration of that name in this scope (outer mutations). */
+  outerReassigned: Set<string>;
 }
 
 function visitBlockBuildScope(block: P.BlockStat, scope: ScopeInfo, results: WeakSet<P.LocalStat>): void {
@@ -20,12 +25,28 @@ function visitBlockBuildScope(block: P.BlockStat, scope: ScopeInfo, results: Wea
 }
 
 function newScope(): ScopeInfo {
-  return { declared: new Map(), reassigned: new Set() };
+  return { declared: new Map(), allStats: [], reassigned: new Set(), outerReassigned: new Set() };
+}
+
+function recordReassign(scope: ScopeInfo, name: string): void {
+  if (scope.declared.has(name)) {
+    scope.reassigned.add(name);
+  } else {
+    scope.outerReassigned.add(name);
+  }
+}
+
+function propagateOuter(parent: ScopeInfo, child: ScopeInfo): void {
+  for (const r of child.outerReassigned) {
+    recordReassign(parent, r);
+  }
 }
 
 function finalize(scope: ScopeInfo, results: WeakSet<P.LocalStat>): void {
-  for (const [name, stat] of scope.declared) {
-    if (!scope.reassigned.has(name)) results.add(stat);
+  for (const stat of scope.allStats) {
+    if (stat.vars.every((v) => !scope.reassigned.has(v.name))) {
+      results.add(stat);
+    }
   }
 }
 
@@ -38,10 +59,11 @@ function walkExpr(expr: P.Expr, scope: ScopeInfo, results: WeakSet<P.LocalStat>)
       // names NOT declared in the inner scope are closure mutations of
       // outer locals and propagate up.
       const inner = newScope();
-      if (expr.body) visitBlockBuildScope(expr.body, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
+      for (const a of expr.args ?? []) {
+        inner.declared.set(a.name, null as unknown as P.LocalStat);
       }
+      if (expr.body) visitBlockBuildScope(expr.body, inner, results);
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }
@@ -91,15 +113,17 @@ function walkExpr(expr: P.Expr, scope: ScopeInfo, results: WeakSet<P.LocalStat>)
 function walkStat(stat: P.Stat, scope: ScopeInfo, results: WeakSet<P.LocalStat>): void {
   switch (stat.type) {
     case 'Local': {
-      // Multi-decl: only mark the entire LocalStat const if none of its
-      // vars are reassigned within the scope.
+      // Walk RHS values before declaring LHS so `local x = f()` where `f()`
+      // mutates outer `x` propagates to the outer binding.
+      for (const val of stat.values) walkExpr(val, scope, results);
+      scope.allStats.push(stat);
       for (const v of stat.vars) {
-        // If a same-name local was already declared earlier in the scope,
-        // this re-declares (shadows). Mark previous as not-const (it can
-        // still get the const status separately based on its own reassign).
+        if (scope.declared.has(v.name)) {
+          // Same-scope shadow emits an assignment to the existing binding.
+          scope.reassigned.add(v.name);
+        }
         scope.declared.set(v.name, stat);
       }
-      for (const val of stat.values) walkExpr(val, scope, results);
       return;
     }
     case 'Expr':
@@ -111,7 +135,7 @@ function walkStat(stat: P.Stat, scope: ScopeInfo, results: WeakSet<P.LocalStat>)
     case 'Assign': {
       for (const target of stat.vars) {
         if (target.type === 'Local') {
-          scope.reassigned.add(target.name);
+          recordReassign(scope, target.name);
         }
         walkExpr(target, scope, results);
       }
@@ -119,32 +143,23 @@ function walkStat(stat: P.Stat, scope: ScopeInfo, results: WeakSet<P.LocalStat>)
       return;
     }
     case 'CompoundAssign': {
-      if (stat.var.type === 'Local') scope.reassigned.add(stat.var.name);
+      if (stat.var.type === 'Local') recordReassign(scope, stat.var.name);
       walkExpr(stat.var, scope, results);
       walkExpr(stat.value, scope, results);
       return;
     }
     case 'If': {
       walkExpr(stat.condition, scope, results);
-      // Inner branches: walk with same scope (Luau shares scope across if).
-      // But locals declared INSIDE a branch don't leak — they're new
-      // sub-scopes that may finalize independently. Simpler heuristic: a
-      // branch is a new sub-scope.
       const innerThen = newScope();
       if (stat.thenBody.type === 'Block') visitBlockBuildScope(stat.thenBody, innerThen, results);
       else walkStat(stat.thenBody, innerThen, results);
-      // Propagate reassignments to enclosing scope.
-      for (const r of innerThen.reassigned) {
-        if (!innerThen.declared.has(r)) scope.reassigned.add(r);
-      }
+      propagateOuter(scope, innerThen);
       finalize(innerThen, results);
       if (stat.elseBody) {
         const innerElse = newScope();
         if (stat.elseBody.type === 'Block') visitBlockBuildScope(stat.elseBody, innerElse, results);
         else walkStat(stat.elseBody, innerElse, results);
-        for (const r of innerElse.reassigned) {
-          if (!innerElse.declared.has(r)) scope.reassigned.add(r);
-        }
+        propagateOuter(scope, innerElse);
         finalize(innerElse, results);
       }
       return;
@@ -155,9 +170,7 @@ function walkStat(stat: P.Stat, scope: ScopeInfo, results: WeakSet<P.LocalStat>)
       const inner = newScope();
       if (stat.body.type === 'Block') visitBlockBuildScope(stat.body, inner, results);
       else walkStat(stat.body, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
-      }
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }
@@ -166,55 +179,54 @@ function walkStat(stat: P.Stat, scope: ScopeInfo, results: WeakSet<P.LocalStat>)
       walkExpr(stat.to, scope, results);
       if (stat.step) walkExpr(stat.step, scope, results);
       const inner = newScope();
+      inner.declared.set(stat.var.name, null as unknown as P.LocalStat);
       if (stat.body.type === 'Block') visitBlockBuildScope(stat.body, inner, results);
       else walkStat(stat.body, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
-      }
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }
     case 'ForIn': {
       for (const v of stat.values) walkExpr(v, scope, results);
       const inner = newScope();
+      for (const v of stat.vars) inner.declared.set(v.name, null as unknown as P.LocalStat);
       if (stat.body.type === 'Block') visitBlockBuildScope(stat.body, inner, results);
       else walkStat(stat.body, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
-      }
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }
     case 'Block': {
       const inner = newScope();
       visitBlockBuildScope(stat, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
-      }
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }
     case 'LocalFunction': {
-      // Local function name itself: bound by `local function`. It's a
-      // single binding, never reassigned (Luau doesn't allow `f = …` to
-      // mutate the function-form local from this scope's perspective).
-      // Function body opens a fresh scope. Any assignments inside the
-      // body to names NOT declared inside propagate up — those are
-      // closure-captured mutations of outer locals.
-      const inner = newScope();
-      if (stat.func.body) visitBlockBuildScope(stat.func.body, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
+      // If a same-name local already exists in this scope, codegen emits an
+      // assignment `f = function() {}` so the earlier binding cannot be `const`.
+      if (scope.declared.has(stat.name.name)) {
+        scope.reassigned.add(stat.name.name);
+      } else {
+        scope.declared.set(stat.name.name, null as unknown as P.LocalStat);
       }
+      const inner = newScope();
+      for (const a of stat.func.args ?? []) {
+        inner.declared.set(a.name, null as unknown as P.LocalStat);
+      }
+      if (stat.func.body) visitBlockBuildScope(stat.func.body, inner, results);
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }
     case 'Function': {
       const inner = newScope();
-      if (stat.func.body) visitBlockBuildScope(stat.func.body, inner, results);
-      for (const r of inner.reassigned) {
-        if (!inner.declared.has(r)) scope.reassigned.add(r);
+      for (const a of stat.func.args ?? []) {
+        inner.declared.set(a.name, null as unknown as P.LocalStat);
       }
+      if (stat.func.body) visitBlockBuildScope(stat.func.body, inner, results);
+      propagateOuter(scope, inner);
       finalize(inner, results);
       return;
     }

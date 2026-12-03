@@ -95,6 +95,8 @@ describe('arith', () => {
 
     it('throws on incompatible types without metamethods', () => {
       expect(() => luaAdd({}, 1)).toThrow(LuaError);
+      expect(() => luaAdd('', 1)).toThrow(LuaError);
+      expect(() => luaConcat([1, 2], 'x')).toThrow(LuaError);
     });
   });
 });
