@@ -70,7 +70,7 @@ jobs:
       # footer ourselves below.
       - name: Get release body from Release Drafter
         id: drafter
-        uses: release-drafter/release-drafter@v7
+        uses: release-drafter/release-drafter@v8
         with:
           publish: false
           tag: v${{ inputs.version }}
